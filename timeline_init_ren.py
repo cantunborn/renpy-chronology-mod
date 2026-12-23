@@ -33,9 +33,17 @@ _tl_builtin_id = _tl_builtins.id
 _TL_MIN = min
 _TL_MAX = max
 
+## Folder the mod is installed in, relative to game/ and ending in "/" (empty if
+## unpacked straight into game/). Detected, because players may rename it.
+_TL_MOD_PREFIX = renpy.get_filename_line()[0].replace("\\", "/").rpartition("/")[0] + "/"
+if _TL_MOD_PREFIX.startswith("game/"):
+    _TL_MOD_PREFIX = _TL_MOD_PREFIX[len("game/"):]
+if _TL_MOD_PREFIX in ("/", "game/"):
+    _TL_MOD_PREFIX = ""
+
 def _tl_log(msg):  # type: (str) -> None
     try:
-        debug_path = os.path.join(renpy.config.gamedir, "renpy-chronology-mod", "debug.txt")
+        debug_path = os.path.join(renpy.config.gamedir, _TL_MOD_PREFIX + "debug.txt")
         with open(debug_path, "a") as f:
             f.write(msg + "\n")
     except Exception:

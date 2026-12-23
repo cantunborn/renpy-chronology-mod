@@ -9,7 +9,7 @@ The jump feature lets players click any past choice in the timeline (or modal) a
 ## Main Files
 
 - `backend/tl_saveload_ren.py` — `_tl_jump`, `_tl_cancel_jump`, `_find_slot`, `_tl_clear_replay_state`, slot-naming helpers
-- `backend/tl_snapshot_cache_ren.py` — `TLSnapshotCache`, `_tl_capture_snapshot`, `_tl_unfreeze_from_snapshot`, snapshot cache singleton on `renpy.game.log`
+- `backend/tl_snapshot_cache_ren.py` — `TLSnapshotCache`, `_tl_capture_snapshot`, `_tl_unfreeze_from_snapshot`, snapshot files indexed by `renpy.game.log._tl_snap_index`
 - `backend/tl_shadow_path_ren.py` — `_tl_consume_shadow_path`, `_tl_shadow_match`
 - `timeline_hooks_ren.py` — `_tl_store_wrapper` (replay interception + shadow consumption), `_tl_on_load` (shadow reconstruction from persistent)
 - `timeline_screen.rpy` — `_tl_do_load` label, `_tl_do_chap_end_jump` label
@@ -33,7 +33,7 @@ _tl_jump(node_index, option_index)
         -> persistent._tl_prev_thumb    = prev_node["thumb_bytes"]
         -> persistent._tl_replaying     = True
     -> renpy.save_persistent()
-    -> _tl_get_menu_snapshot(node_index)      — look up in renpy.game.log._tl_snapshot_cache
+    -> _tl_get_menu_snapshot(node_index)      — look up in the index, read from <savedir>/_tl_cache/
         -> if valid: _dispatch_snap(snap)     [SNAPSHOT PATH — primary]
                persistent._tl_synthetic_jump = True
                renpy.game._tl_pending_snap = snap
@@ -51,10 +51,10 @@ label _tl_do_load
        config.after_load_callbacks still fires via new_log.unfreeze(roots, label="_after_load"),
        the same "_after_load" mechanism renpy.load() itself uses (loadsave.py:826), so
        _tl_on_load / _tl_heal_restarting_screens still run after a synthetic jump]
-        -> {"roots":..., "ctx":..., "rollback_limit":...} (current) -> roots deep-copied fresh (roots may share frozen references with other cached snapshots; the deepcopy on the way out means the live store never ends up aliased to cache-owned objects); ctx is a pickled bytes blob, unpickled via renpy.compat.pickle — unpickling always produces a fresh independent object graph, so no separate deepcopy is needed for ctx
+        -> {"roots":..., "ctx":..., "rollback_limit":...} (current) -> roots deep-copied fresh (roots may share frozen references with later captures; the deepcopy keeps the live store from aliasing them); ctx is a pickled bytes blob, unpickled via renpy.compat.pickle — unpickling always produces a fresh independent object graph, so no separate deepcopy is needed for ctx
         -> {"roots":..., "context":...} (legacy pre-blob) -> _tl_unfreeze_legacy() -> deepcopy roots/ctx, rollback_limit falls back to config.hard_rollback_limit
         -> _tl_build_and_unfreeze(roots, ctx, ..., rollback_limit) builds synthetic RollbackLog
-        -> copies snapshot cache to new_log before unfreeze
+        -> copies the snapshot index to new_log, sets new_log.current
         -> calls unfreeze() — atomically teleports engine to capture point
 
 --- disk fallback path ---
@@ -81,7 +81,7 @@ _tl_store_wrapper (intercepts renpy.store.menu / renpy.exports.menu)
 
 ## Snapshot System (Primary Path)
 
-A **snapshot** is captured in `_tl_record_before` immediately before each menu fires, via `TLSnapshotCache.capture()` (the free function `_tl_capture_snapshot()` is a thin wrapper delegating to the singleton instance at `renpy.game.log._tl_snapshot_cache`):
+A **snapshot** is captured in `_tl_record_before` immediately before each menu fires, via `TLSnapshotCache.capture()` (the free function `_tl_capture_snapshot()` is a thin wrapper delegating to the per-process `TLSnapshotCache` object):
 
 1. Calls `renpy.game.log.complete(False)` to flush any pending store deltas into the rollback log
 2. Takes `context().rollback_copy()` to get the current execution context (this unconditionally forces `interacting = False`, matching what Ren'Py's own rollback copies always have)
@@ -92,20 +92,20 @@ A **snapshot** is captured in `_tl_record_before` immediately before each menu f
 
 **Why ctx is pickled, not stored live:** `rollback_copy()` only shallow-copies `scene_lists` (`SceneLists.__init__` does `self.layers[i] = oldsl.layers[i][:]` — a new list, but the same `ScreenDisplayable`/`SceneListEntry` object references). A cached snapshot's `ctx` therefore aliased the *live* session's screen objects until the value was actually unfrozen. Because `TLSnapshotCache` deliberately keeps snapshots alive across multiple `unfreeze()` calls (unlike ordinary gameplay, where the whole rollback log — aliasing and all — is discarded at the one real load Ren'Py expects), each `unfreeze()`'s `before_restart()` (see below) could mark a screen `restarting=True` in a way that leaked into every other cached snapshot sharing that same live object, corrupting them for future jumps and for the save file itself. Pickling `ctx` at capture time snapshots the whole object graph *by value* instead of by reference — the same guarantee real Ren'Py saves already rely on (`loadsave.py:417` pickles the entire `renpy.game.log`, screens and all, on every save) — closing the hole uniformly instead of auditing `scene_lists`/`info`/`music`/`movie` individually.
 
-**Reference-sharing freeze (current design):** `_freeze_roots` is the core of the cache. For every key in the live roots, it compares the live value against the value frozen at the *previous* capture using `_tl_values_equal(a, b)` — a single generic comparator used uniformly regardless of value type (`a is b` fast path, else `pickle.dumps(a) == pickle.dumps(b)`; deliberately not type-specialized, since the design must not assume anything about which game vars do or don't mutate). If equal, the frozen roots dict reuses the *previous* frozen reference for that key (not the live object); if changed or new, it gets a fresh `copy.deepcopy`. The result: every mutable value is deep-copied exactly once, ever, and every snapshot that captures it unchanged shares that same frozen object by reference. Because unchanged values across dozens of cached menus now point at the *same* Python object, Ren'Py's own single combined save pickle dedupes them for free via its normal memo table when the whole `renpy.game.log` (cache included) is serialized in one `pickle.dump()` call — no manual compression needed. `self._last_roots` tracks the most recently frozen roots dict so the next capture has something to diff against; it starts `None`, so the very first capture ever made has nothing to compare against and deep-copies everything.
+**Reference-sharing freeze:** `_freeze_roots` reuses the previous capture's frozen copy of each unchanged value (`_tl_values_equal`) and deep-copies the rest. This applies to memory only; each snapshot is pickled whole into its own file.
 
-Snapshots are stored on `TLSnapshotCache.menu` / `.chapter` (both plain `builtins.dict`, keyed by `node_index` for menus and `label_name` for chapters), an instance living at `renpy.game.log._tl_snapshot_cache`. Storing on `renpy.game.log` means:
-- The cache is outside `store`, so it never appears in `get_roots()` — no recursive cycle
-- Loading a save replaces `renpy.game.log`, so the cache comes back with it automatically
-- `TLSnapshotCache.transfer_to(new_log)` (via `_tl_transfer_snapshot_cache`) copies the whole cache instance to the new log during `_tl_unfreeze_from_snapshot` before the unfreeze replaces the current log
+**Storage:** Snapshots are files in `<savedir>/_tl_cache/`, not part of the save. `renpy.game.log._tl_snap_index` holds only builtins (`{"menu": {node_index: (filename, sha256)}, "chapter": {label: (filename, sha256)}}`), so saves still load without the mod. Files are never rewritten, so saves from different branches cannot overwrite each other. A file is loaded only if its hash matches the save's record. Least recently used files are deleted beyond `TL_SNAPSHOT_CACHE_MAX_BYTES` (1 GB); a missing file falls back to a save slot.
+- The index is outside `store`, so it never appears in `get_roots()`
+- Loading a save replaces `renpy.game.log`, so the matching index comes back with it
+- `_tl_transfer_snapshot_cache` carries the index to the synthetic log before unfreeze
+- A cache embedded by an older version is moved to files on load
+- Copying one save to another machine does not copy its snapshot files
 
 **Restoration**: `_tl_unfreeze_from_snapshot` dispatches on snap shape:
-- `{"roots": ..., "ctx": ..., "rollback_limit": ...}` (current shape, written by every capture since ctx became a pickled blob): `roots` is deep-copied fresh before use — necessary because it may still be sharing frozen references with other entries still sitting in the cache; the live store must never end up aliased to a cache-owned object, or a later jump to a *different* cached node could observe mutations made by ordinary forward gameplay after this jump. `ctx` is unpickled via `renpy.compat.pickle.loads` — unpickling always constructs a brand-new object graph, so no separate deepcopy is needed for it.
+- `{"roots": ..., "ctx": ..., "rollback_limit": ...}` (current shape, written by every capture since ctx became a pickled blob): `roots` is deep-copied fresh before use — necessary because a freshly captured snapshot may share frozen references with `_last_roots`, which the live store must not alias. `ctx` is unpickled via `renpy.compat.pickle.loads` — unpickling always constructs a brand-new object graph, so no separate deepcopy is needed for it.
 - `{"roots": ..., "context": ...}` (legacy pre-blob format — still present inside saves made before ctx became a pickled blob, until each cached node is naturally re-captured by being revisited): routed to `_tl_unfreeze_legacy()`, which `copy.deepcopy`s both `roots` and `context` before use, for the same live-aliasing reason as above. Legacy snaps never captured a historical `rollback_limit`, so this path falls back to `renpy.config.hard_rollback_limit`. (An intermediate pickled-blob format — `{"blob": bytes}`, compressed with a shared zlib dictionary in one iteration — existed briefly during development but was never committed/released, so no read-compat path exists for it.)
 
-Both paths converge on the shared `_tl_build_and_unfreeze(roots, ctx, log_prefix, rollback_limit)`, which forces `ctx.interacting = False`, builds the synthetic single-entry `RollbackLog`, sets `new_log.rollback_limit = rollback_limit`, copies the snapshot cache, and calls `unfreeze()` — atomically replacing the live game state with the captured state.
-
-**Verification note:** a real 68-menu save was inspected directly (raw `zipfile`/`pickle` read of the on-disk file, bypassing `renpy.load()`) to confirm the design holds up under actual gameplay: exactly one `TLSnapshotCache` instance, 872 distinct objects backing 32,120 snapshot-root references (97.3% reference-sharing), and — checked explicitly — no object shared across multiple cached snapshots ever carried different content at different appearances (which would indicate something mutated a supposedly-frozen value in place). `_tl_test_snapshot_cache_save_round_trip` in `timeline_tests_ren.py` automates this same check via a real `renpy.save()` to a private slot followed by a raw read-back — deliberately never calling `renpy.load()`, which would replace the live store and jump execution mid-test-run.
+Both paths converge on the shared `_tl_build_and_unfreeze(roots, ctx, log_prefix, rollback_limit)`, which forces `ctx.interacting = False`, builds the synthetic single-entry `RollbackLog`, sets `new_log.rollback_limit = rollback_limit`, copies the snapshot index, sets `new_log.current`, and calls `unfreeze()` — atomically replacing the live game state with the captured state.
 
 **Rollback allowance (`rollback_limit`)**: the synthetic log's `rollback_limit` is set to the value captured at snapshot time, not hardcoded. `RollbackLog.rollback()` (called from inside `unfreeze()`) decrements it by 1 while consuming the synthetic entry — the same cost a real `renpy.load()` pays against the save's own `rollback_limit`. Passing the historical value straight through therefore reproduces exactly what "made a save right before the menu, then loaded it" would look like, rather than resetting the player's rollback depth to near-zero.
 
@@ -169,7 +169,7 @@ After the recovery load, the game is back at the exact point where the player op
 ## Important Invariants
 
 - Recovery save is always written **before** any other state is mutated in `_tl_jump`. If anything fails after that point, cancel still works.
-- Snapshots are stored on `renpy.game.log`, not in `store` or `persistent`, so they never appear in `get_roots()` — no O(N²) recursive cycle.
+- The snapshot index lives on `renpy.game.log`, not in `store` or `persistent`, so it never appears in `get_roots()`.
 - `persistent._tl_replay_path` (not `store._tl_shadow_path`) is used to transport shadow entries across a load because store vars are overwritten by `renpy.load`. Reconstruction happens in `_tl_on_load`.
 - `_tl_consume_shadow_path` matches by `ast_key` (AST-stable tuple); list-form `ast_key` from old saves is coerced to tuple for backward compat.
 - `config.skipping` is cleared unconditionally when the target menu is reached, even if the player had skip mode active before the jump.

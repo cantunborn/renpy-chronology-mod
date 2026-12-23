@@ -314,29 +314,10 @@ screen timeline():
                     if _tl_max_cols < 1: _tl_max_cols = 1
                     _tl_cols     = _tl_max_cols if _tl_max_cols < 5 else 5
                     _tl_card_w   = (_tl_avail - (_tl_spacing * (_tl_cols - 1))) // _tl_cols
-                    ## Build flat item list; chapter_end node flag drives divider position
+                    ## Build flat item list; chapter markers drive divider positions
                     _tl_items = []
-                    _tl_cur_row = []
-                    _tl_marked_chapters = set()
                     try:
-                        for _n in _tl_history:
-                            _tl_cur_row.append(_n)
-                            if len(_tl_cur_row) == _tl_cols:
-                                _tl_items.append(("row", list(_tl_cur_row)))
-                                _tl_cur_row = []
-                            if _n.get("chapter_end"):
-                                _ch = _n["chapter_end"]
-                                _tl_marked_chapters.add(_ch)
-                                if _tl_cur_row:
-                                    _tl_items.append(("row", list(_tl_cur_row)))
-                                    _tl_cur_row = []
-                                _tl_items.append(("divider", _ch, _tl_chapters.get(_ch, "")))
-                        if _tl_cur_row:
-                            _tl_items.append(("row", list(_tl_cur_row)))
-                        ## Chapters that fired before any history node (no node to mark)
-                        for _m in _tl_chapter_markers:
-                            if _m["chapter_name"] not in _tl_marked_chapters:
-                                _tl_items.append(("divider", _m["chapter_name"], _m["end_label"]))
+                        _tl_items = _tl_timeline_items(_tl_history, _tl_chapter_markers, _tl_cols)
                     except Exception as _build_err:
                         _tl_log("TL screen ERROR building items: {}".format(_build_err))
 

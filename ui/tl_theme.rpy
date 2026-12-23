@@ -165,11 +165,11 @@ init python:
 
 init python:
     try:
-        _tl_font_reg  = getattr(gui, "text_font", None) or "renpy-chronology-mod/fonts/Inter-Regular.ttf"
-        _tl_font_bold = getattr(gui, "name_text_font", None) or getattr(gui, "interface_text_font", None) or "renpy-chronology-mod/fonts/Inter-Bold.ttf"
+        _tl_font_reg  = getattr(gui, "text_font", None) or _TL_MOD_PREFIX + "fonts/Inter-Regular.ttf"
+        _tl_font_bold = getattr(gui, "name_text_font", None) or getattr(gui, "interface_text_font", None) or _TL_MOD_PREFIX + "fonts/Inter-Bold.ttf"
     except Exception:
-        _tl_font_reg  = "renpy-chronology-mod/fonts/Inter-Regular.ttf"
-        _tl_font_bold = "renpy-chronology-mod/fonts/Inter-Bold.ttf"
+        _tl_font_reg  = _TL_MOD_PREFIX + "fonts/Inter-Regular.ttf"
+        _tl_font_bold = _TL_MOD_PREFIX + "fonts/Inter-Bold.ttf"
 
     ## FontGroups: DejaVuSans covers special glyph ranges; game/Inter font handles everything else.
     ## DejaVuSans ranges must be added first — first match wins.
@@ -182,14 +182,28 @@ init python:
         (0x25CF, 0x25CF),   ## ● filled circle
     ]
 
-    def _tl_make_fontgroup(base):
+    def _tl_make_fontgroup(base, fallback):
         fg = FontGroup()
         for _start, _end in _TL_GLYPH_RANGES:
-            fg = fg.add("DejaVuSans.ttf", _start, _end)
-        return fg.add(base, 0, 0x10FFFF)
+            fg.add("DejaVuSans.ttf", _start, _end)
 
-    _tl_fontgroup      = _tl_make_fontgroup(_tl_font_reg)
-    _tl_bold_fontgroup = _tl_make_fontgroup(_tl_font_bold)
+        ## gui fonts can be an alias from config.font_name_map, which add() rejects.
+        base = getattr(config, "font_name_map", {}).get(base, base)
+
+        if not isinstance(base, FontGroup):
+            return fg.add(base, 0, 0x10FFFF)
+
+        ## start=None merges the game's group instead of nesting it.
+        fg.add(base, None, None)
+        for _cp, _target in getattr(base, "char_map", {}).items():
+            if not any(s <= _cp <= e for s, e in _TL_GLYPH_RANGES):
+                fg.char_map.setdefault(_cp, _target)
+
+        ## Only used if the game's group has no default font of its own.
+        return fg.add(fallback, None, None)
+
+    _tl_fontgroup      = _tl_make_fontgroup(_tl_font_reg,  _TL_MOD_PREFIX + "fonts/Inter-Regular.ttf")
+    _tl_bold_fontgroup = _tl_make_fontgroup(_tl_font_bold, _TL_MOD_PREFIX + "fonts/Inter-Bold.ttf")
 
 
 style tl_base is text:

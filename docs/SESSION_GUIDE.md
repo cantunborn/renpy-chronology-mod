@@ -26,7 +26,7 @@ The mod is split across three layers:
 
 **Subsystem modules (`backend/`)** — all run at `init -2 python:`
 - `tl_saveload_ren.py` — jump control: `_tl_jump`, `_tl_cancel_jump`, `_find_slot` (disk fallback), slot-naming helpers, recovery save write
-- `tl_snapshot_cache_ren.py` — snapshot capture (`_tl_capture_snapshot`), cache on `renpy.game.log`, restore via `_tl_unfreeze_from_snapshot`
+- `tl_snapshot_cache_ren.py` — snapshot capture (`_tl_capture_snapshot`), files in `<savedir>/_tl_cache/`, restore via `_tl_unfreeze_from_snapshot`
 - `tl_assets_ren.py` — thumbnail capture, asset resolution, displayable creation, caching
 - `tl_ghost_logic_ren.py` — ghost card synthesis; monkey-patches `renpy.ast.If.execute` and `Python.execute`
 - `tl_route_logic_ren.py` — route tracker: AST index build, chip filtering/ordering, var change detection pipeline

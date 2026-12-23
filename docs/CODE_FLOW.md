@@ -37,24 +37,24 @@ Chapter-end persistence hangs off the same runtime layer. `_tl_chapter_label_cb(
 Each `backend/` file owns one subsystem. All run at `init -2 python:` so they are defined before the top-level hooks.
 
 ### `backend/tl_snapshot_cache_ren.py`
-Snapshot capture, cache, and restore. A `TLSnapshotCache` instance lives on `renpy.game.log._tl_snapshot_cache` (outside `store`, so never in `get_roots()`), exposing `.menu`/`.chapter` dicts (not subscriptable on the cache object itself).
+Snapshot capture, cache, and restore. Snapshots are files in `<savedir>/_tl_cache/`, not part of the save. `renpy.game.log._tl_snap_index` holds only builtins (`{"menu": {node_index: (filename, sha256)}, "chapter": {label: (filename, sha256)}}`), so saves still load without the mod. Files are never rewritten, so saves from different branches cannot overwrite each other. A file is loaded only if its hash matches the save's record. Least recently used files are deleted beyond `TL_SNAPSHOT_CACHE_MAX_BYTES` (1 GB); a missing file falls back to a save slot.
 
-Reference-sharing design: the cache owns exactly one frozen (deep-copied-once) reference for every distinct mutable value ever captured. `_freeze_roots(live_roots)` diffs each live value against the value frozen last capture via `_tl_values_equal(a, b)` (`a is b` fast path, else `pickle.dumps(a) == pickle.dumps(b)`, one generic comparator applied uniformly — no per-type assumptions about which vars mutate). Unchanged → reuse the prior frozen reference; changed/new → fresh `copy.deepcopy`. Unchanged values across many cached snapshots end up as the same object, so Ren'Py's own combined save pickle dedupes them via its memo table automatically.
+Reference sharing (in memory only): `_freeze_roots(live_roots)` reuses the previous capture's frozen copy of each unchanged value (`_tl_values_equal`) and deep-copies the rest. Each file pickles its own snapshot, so nothing is shared on disk.
 
 - `TLSnapshotCache.capture()` (wrapped by `_tl_capture_snapshot()`) — flush log, record `get_roots()` and `renpy.game.log.rollback_limit`; patch `ctx.current` to enclosing label for compiled `.rpyc` compat; freeze roots via `self._freeze_roots(...)`; returns `{"roots": frozen_roots, "ctx": ctx, "rollback_limit": rollback_limit}`
 - `_tl_cache_menu_snapshot(node_index, snap)` — write snap to `cache.menu[node_index]`
 - `_tl_cache_chapter_snapshot(label_name, snap)` — write snap to `cache.chapter[label_name]`
 - `_tl_get_menu_snapshot(node_index)` — lookup
 - `_tl_get_chapter_snapshot(label_name)` — lookup
-- `_tl_init_snapshot_cache()` — ensure cache exists on current log (called by `_tl_on_load`); uses `isinstance(cache, TLSnapshotCache)` guard so a stale `dict` from rpyc-replacement deserialization is replaced rather than passed through
-- `_tl_transfer_snapshot_cache(new_log)` — `TLSnapshotCache.transfer_to`: sets `new_log._tl_snapshot_cache = self` (called during unfreeze)
-- `_tl_build_and_unfreeze(roots, ctx, log_prefix, rollback_limit)` — shared tail of both unfreeze paths: force `ctx.interacting = False`; build synthetic single-entry `RollbackLog` with `rollback_limit` set to the value passed in (captured at snapshot time — `unfreeze()`'s internal `rollback()` decrements it by 1 consuming the entry, the same cost a real load pays, so this reproduces "made a save right here, then loaded it" rather than resetting rollback depth); copy cache to new log; call `unfreeze()` — atomically replaces live game state
+- `_tl_init_snapshot_cache()` — called by `_tl_on_load`; moves a cache embedded by an older version (`log._tl_snapshot_cache`) out to files
+- `_tl_transfer_snapshot_cache(new_log)` — sets `new_log._tl_snap_index` (called during unfreeze)
+- `_tl_build_and_unfreeze(roots, ctx, log_prefix, rollback_limit)` — shared tail of both unfreeze paths: force `ctx.interacting = False`; build synthetic single-entry `RollbackLog` with `rollback_limit` set to the value passed in (captured at snapshot time — `unfreeze()`'s internal `rollback()` decrements it by 1 consuming the entry, the same cost a real load pays, so this reproduces "made a save right here, then loaded it" rather than resetting rollback depth); copy the snapshot index to the new log; set `new_log.current`; call `unfreeze()` — atomically replaces live game state
 - `_tl_unfreeze_legacy(snap)` — pre-blob `{"roots", "context"}` snaps: deep-copies both (Ren'Py's real `unfreeze()` aliases roots into `store_dicts`, uncopied); deepcopy failures propagate rather than falling back to a live/aliased reference; no historical `rollback_limit` was ever captured, falls back to `renpy.config.hard_rollback_limit`
-- `_tl_unfreeze_from_snapshot(snap)` — dispatches on shape: `"context"` key present → legacy → `_tl_unfreeze_legacy()`; otherwise current live shape → deep-copy `roots`/`ctx` fresh (roots may still share frozen references with other cache entries). Both converge on `_tl_build_and_unfreeze`
+- `_tl_unfreeze_from_snapshot(snap)` — dispatches on shape: `"context"` key present → legacy → `_tl_unfreeze_legacy()`; otherwise current live shape → deep-copy `roots`/`ctx` fresh (roots may still share frozen references with later captures). Both converge on `_tl_build_and_unfreeze`
 
 ### `backend/tl_saveload_ren.py`
 Jump control: snapshot-primary, disk saves as backward-compat fallback. Only disk write is the recovery save.
-- `_tl_save_no_screenshot(slot)` — write a save with no screenshot and no dir-scan (`mutate_flag=False`); RenPy 7/8 compat
+- `_tl_save_no_screenshot(slot)` — write a save with no screenshot; uses `include_screenshot` where `renpy.save()` has it, else substitutes a blank PNG
 - `_tl_pre_save_slot(node_index, context, ast_key=None)` — hashed slot name for pre-menu saves (`_pre_*`); hash includes `ast_key` for sandbox-game disambiguation
 - `_tl_find_pre_save(node_index, context, ast_key=None)` — check if an exact pre-save exists for this node+context+ast_key (backward compat; no new pre-saves written)
 - `_tl_save_slot(node_index, context)` — `_ch_*` slot name; used by `_find_slot` to read old checkpoint saves
@@ -122,9 +122,11 @@ Shadow path / replay aid.
 
 ### `backend/tl_chapter_ren.py`
 Chapter loading helpers.
-- `_tl_load_chapters()` — load chapter definitions from JSON
+- `_tl_chapters_path()` — first `chapters.json` found in: `Ren'Py Data/` beside `game/`, the save folder, the mod folder
+- `_tl_load_chapters()` — load chapter definitions from that file
 - `_tl_dedup_chapters(raw)` — deduplicate chapter list
 - `_tl_chapter_marker_exists(markers, chapter, after_idx)` — check if a chapter-end marker exists
+- `_tl_timeline_items(history, markers, cols)` — lay out card rows and chapter dividers
 - `_tl_rollback_timeline(history, context, markers, label, chapters)` — trim history to a chapter boundary
 
 ### `backend/tl_menu_location_ren.py`

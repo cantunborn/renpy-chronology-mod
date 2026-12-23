@@ -26,20 +26,23 @@ _TL_EMPTY_PNG = (
 
 def _tl_save_no_screenshot(slot):  # type: (str) -> None
     """Call renpy.save(slot) without including a screenshot."""
-    renpy_major = getattr(renpy, "version_tuple", (7,))[0]
-    if renpy_major >= 8:
+    ## Feature test, not a version test: older 8.x releases lack this argument.
+    try:
         renpy.save(slot, include_screenshot=False, mutate_flag=False)
-    else:
-        iface = renpy.game.interface
-        assert iface is not None
+        return
+    except TypeError:
+        pass
+
+    iface = renpy.game.interface
+    assert iface is not None
+    try:
+        iface.get_screenshot = lambda: _TL_EMPTY_PNG
+        renpy.save(slot)
+    finally:
         try:
-            iface.get_screenshot = lambda: _TL_EMPTY_PNG
-            renpy.save(slot)
-        finally:
-            try:
-                del iface.get_screenshot
-            except AttributeError:
-                pass
+            del iface.get_screenshot
+        except AttributeError:
+            pass
 
 def _tl_save_slot(node_index, context):  # type: (int, list) -> str
     raw = repr(tuple(context))
@@ -148,7 +151,9 @@ def _find_slot(node_index, hist, context):  # type: (int, list, list) -> Optiona
         return pre_slot
 
     hist_by_idx   = {node["index"]: node for node in hist}
-    marker_by_idx = {marker["after_index"]: marker for marker in store._tl_chapter_markers}
+    markers_by_idx = {}
+    for marker in store._tl_chapter_markers:
+        markers_by_idx.setdefault(marker["after_index"], []).append(marker)
 
     for idx in range(node_index - 1, -1, -1):
         hist_node = hist_by_idx.get(idx)
@@ -160,8 +165,7 @@ def _find_slot(node_index, hist, context):  # type: (int, list, list) -> Optiona
             if os.path.exists(os.path.join(save_dir, chk_slot + "-LT1.save")):
                 return chk_slot
 
-        chap_marker = marker_by_idx.get(idx)
-        if chap_marker:
+        for chap_marker in reversed(markers_by_idx.get(idx, [])):
             slot_name = _tl_chap_end_slot_name(chap_marker["end_label"], context, idx)
             exists, full_slot = _tl_chap_slot_exists(slot_name)
             if exists:

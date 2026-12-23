@@ -51,6 +51,7 @@ _store.persistent = _persistent
 # renpy stub
 _renpy = types.ModuleType("renpy")
 _renpy.config = types.SimpleNamespace(
+    basedir=_root,
     gamedir=_root,
     savedir=_root,
     skipping=False,
@@ -93,6 +94,7 @@ _renpy.seen_label = lambda label: False
 _renpy.seen_translation = lambda tlid: tlid in (_persistent._seen_translates or set())
 _renpy.screenshot_to_bytes = lambda *a, **kw: b""
 _renpy.loadable = lambda f: False
+_renpy.get_filename_line = lambda: ("game/renpy-chronology-mod/timeline_init_ren.py", 1)
 _renpy.version_tuple = (8, 1, 3, 0, 0)
 
 # renpy.display sub-stub — enough for tl_assets_ren.py to load
@@ -272,6 +274,7 @@ sys.modules.setdefault("renpy.ast", _renpy_ast_mod)
 # ---------------------------------------------------------------------------
 
 _rpy_ns = {}
+
 for _f in [
     "backend/tl_ast_utils_ren.py",
     "backend/tl_chapter_ren.py",

@@ -7,7 +7,8 @@ value-freeze/reuse decision) are covered here. capture()/unfreeze() need a
 real renpy.game.log / renpy.rollback environment and are covered by the
 in-game suite (timeline_tests_ren.py) instead.
 """
-import os, sys
+import os, sys, copy, pickle, types
+import pytest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from conftest import _rpy_ns
 
@@ -19,16 +20,6 @@ _TL_PLAIN_DICT  = _rpy_ns["_TL_PLAIN_DICT"]
 class TestMakeCache:
     def test_returns_snapshot_cache_instance(self):
         assert isinstance(_tl_make_cache(), TLSnapshotCache)
-
-    def test_menu_and_chapter_are_plain_dict_not_revertable(self):
-        cache = _tl_make_cache()
-        assert type(cache.menu) is _TL_PLAIN_DICT
-        assert type(cache.chapter) is _TL_PLAIN_DICT
-
-    def test_menu_and_chapter_start_empty(self):
-        cache = _tl_make_cache()
-        assert cache.menu == {}
-        assert cache.chapter == {}
 
     def test_last_roots_starts_none(self):
         assert _tl_make_cache()._last_roots is None
@@ -99,3 +90,59 @@ class TestFreezeRoots:
         assert cache._last_roots is None
         frozen = cache._freeze_roots({"char": {"name": "Alice"}})
         assert frozen["char"] == {"name": "Alice"}
+
+@pytest.fixture
+def game(tmp_path, monkeypatch):
+    renpy = _rpy_ns["renpy"]
+    compat = types.ModuleType("renpy.compat.pickle")
+    compat.dumps, compat.loads = pickle.dumps, pickle.loads
+    pkg = types.ModuleType("renpy.compat")
+    pkg.pickle = compat
+    monkeypatch.setitem(sys.modules, "renpy.compat", pkg)
+    monkeypatch.setitem(sys.modules, "renpy.compat.pickle", compat)
+    monkeypatch.setattr(renpy.config, "savedir", str(tmp_path))
+    monkeypatch.setattr(renpy.game, "log", types.SimpleNamespace(), raising=False)
+    monkeypatch.setattr(renpy.game, "_tl_snapshot_files", None, raising=False)
+    return renpy.game
+
+
+class TestFileCache:
+    SNAP = {"roots": {"store.hp": 1}, "ctx": b"x", "rollback_limit": 3}
+
+    def test_round_trip_and_index_holds_only_builtins(self, game):
+        _rpy_ns["_tl_cache_menu_snapshot"](0, self.SNAP)
+        assert _rpy_ns["_tl_get_menu_snapshot"](0) == self.SNAP
+        assert set(vars(game.log)) == {"_tl_snap_index"}
+        assert b"TLSnap" not in pickle.dumps(game.log._tl_snap_index)
+
+    def test_older_save_keeps_its_own_snapshot(self, game):
+        cache = _rpy_ns["_tl_get_snapshot_cache"]()
+        cache.menu[0] = self.SNAP
+        saved = copy.deepcopy(game.log._tl_snap_index)
+        cache.menu[0] = dict(self.SNAP, rollback_limit=9)
+        game.log._tl_snap_index = saved
+        assert cache.get_menu(0) == self.SNAP
+
+    def test_tampered_or_missing_file_is_ignored(self, game):
+        cache = _rpy_ns["_tl_get_snapshot_cache"]()
+        cache.menu[0] = self.SNAP
+        path = os.path.join(_rpy_ns["_tl_snap_dir"](), game.log._tl_snap_index["menu"][0][0])
+        with open(path, "ab") as f:
+            f.write(b"!")
+        assert cache.get_menu(0) is None
+        os.remove(path)
+        assert cache.get_menu(0) is None
+
+    def test_embedded_cache_is_migrated(self, game):
+        old = TLSnapshotCache.__new__(TLSnapshotCache)
+        old.__dict__.update(menu={4: self.SNAP}, chapter={"ch": self.SNAP}, _last_roots={})
+        game.log._tl_snapshot_cache = old
+        _rpy_ns["_tl_init_snapshot_cache"]()
+        assert not hasattr(game.log, "_tl_snapshot_cache")
+        assert _rpy_ns["_tl_get_menu_snapshot"](4) == self.SNAP
+        assert _rpy_ns["_tl_get_chapter_snapshot"]("ch") == self.SNAP
+
+    def test_prune_respects_budget(self, game, monkeypatch):
+        monkeypatch.setitem(_rpy_ns, "TL_SNAPSHOT_CACHE_MAX_BYTES", 0)
+        _rpy_ns["_tl_cache_menu_snapshot"](0, self.SNAP)
+        assert os.listdir(_rpy_ns["_tl_snap_dir"]()) == []

@@ -30,9 +30,9 @@ Shared AST utilities used by multiple backend files. Loads first (alphabetical s
 
 Snapshot capture, cache management, and restore. All cache and snap dicts are plain `builtins.dict` (not `RevertableDict`) so RenPy's rollback system cannot revert them.
 
-**Cache location and design:** a `TLSnapshotCache` instance lives at `renpy.game.log._tl_snapshot_cache`, with `.menu` (`{node_index: snap}`) and `.chapter` (`{label_name: snap}`) attributes — not subscriptable on the cache object itself. Stored on the log object so it is outside `store` and never in `get_roots()`, eliminating recursive save-file cycles.
+**Cache location and design:** Snapshots are files in `<savedir>/_tl_cache/`, not part of the save. `renpy.game.log._tl_snap_index` holds only builtins (`{"menu": {node_index: (filename, sha256)}, "chapter": {label: (filename, sha256)}}`), so saves still load without the mod. Files are never rewritten, so saves from different branches cannot overwrite each other. A file is loaded only if its hash matches the save's record. Least recently used files are deleted beyond `TL_SNAPSHOT_CACHE_MAX_BYTES` (1 GB); a missing file falls back to a save slot. `TLSnapshotCache` is a single per-process object (on `renpy.game`, never pickled); its `.menu`/`.chapter` properties are dict-like views (`_TLSnapFiles`) over the current log's index. The class name must stay, because older saves contain a pickled instance.
 
-The cache is a **reference-sharing / persistent-data-structure** design: it owns exactly one frozen (deep-copied-once) reference for every distinct mutable value ever captured. `_freeze_roots(live_roots)` diffs each live value against the value frozen in the previous capture (`self._last_roots`) via `_tl_values_equal(a, b)` — a single generic comparator (`a is b` fast path, else `pickle.dumps(a) == pickle.dumps(b)`) applied uniformly to every value type, with no assumptions about which game vars do or don't mutate. Unchanged values reuse the prior frozen reference; changed or new values get a fresh `copy.deepcopy`. Because unchanged values across many cached menus end up pointing at the same object, Ren'Py's own single combined save pickle dedupes them for free via its normal memo table when the whole `renpy.game.log` (cache included) is serialized in one `pickle.dump()` call — restoring the memoization the earlier blob/zdict approach had accidentally broken (see changelog).
+`_freeze_roots(live_roots)` compares each live value with the previous capture (`self._last_roots`) using `_tl_values_equal(a, b)`, reusing the frozen copy when unchanged and deep-copying otherwise. This saves copying and memory; files do not share objects with each other.
 
 **Class methods:**
 
@@ -42,17 +42,16 @@ The cache is a **reference-sharing / persistent-data-structure** design: it owns
 | `capture` | `(self) → dict` | Flushes pending store deltas (`log.complete(False)`), takes a `rollback_copy()` of the current context, patches `ctx.current` to an enclosing label when needed for compiled `.rpyc` files, records `renpy.game.log.get_roots()` and `renpy.game.log.rollback_limit`, freezes the roots via `self._freeze_roots(...)`. Returns `{"roots": frozen_roots, "ctx": ctx, "rollback_limit": rollback_limit}`. |
 | `cache_menu` / `cache_chapter` | `(self, key, snap) → None` | Writes snap to `self.menu[key]` / `self.chapter[key]`. |
 | `get_menu` / `get_chapter` | `(self, key) → dict or None` | `self.menu.get(key)` / `self.chapter.get(key)`. |
-| `transfer_to` | `(self, new_log) → None` | Sets `new_log._tl_snapshot_cache = self`; called before `unfreeze()` so the cache survives the log replacement. |
 
-**Free-function wrappers** (`_tl_make_cache`, `_tl_get_snapshot_cache`, `_tl_init_snapshot_cache`, `_tl_capture_snapshot`, `_tl_cache_menu_snapshot`, `_tl_cache_chapter_snapshot`, `_tl_get_menu_snapshot`, `_tl_get_chapter_snapshot`, `_tl_transfer_snapshot_cache`) all delegate to the singleton instance at `renpy.game.log._tl_snapshot_cache` — no external caller's call signature changed when the cache moved from a dict to a class. Both `_tl_get_snapshot_cache` and `_tl_init_snapshot_cache` guard with `isinstance(cache, TLSnapshotCache)` rather than `hasattr` — a stale `dict` (e.g. from rpyc-replacement deserialization where the class was unavailable at pickle time) is discarded and a fresh cache created in its place.
+**Free functions:** `_tl_make_cache`, `_tl_get_snapshot_cache`, `_tl_capture_snapshot`, `_tl_cache_menu_snapshot`, `_tl_cache_chapter_snapshot`, `_tl_get_menu_snapshot`, `_tl_get_chapter_snapshot` use the per-process object. `_tl_init_snapshot_cache` migrates an embedded cache to files, `_tl_transfer_snapshot_cache` carries the index to a new log, and `_tl_snap_index`, `_tl_write_snap`, `_tl_read_snap`, `_tl_prune_snaps` handle storage.
 
 **Restore-path functions:**
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `_tl_build_and_unfreeze` | `(roots, ctx, log_prefix, rollback_limit) → None (never returns)` | Shared tail of both unfreeze paths: forces `ctx.interacting = False`, builds a synthetic single-entry `RollbackLog` with `rollback_limit` set to the value passed in (captured at snapshot time, not hardcoded — `RollbackLog.rollback()` inside `unfreeze()` decrements it by 1 while consuming the entry, the same cost a real load pays, so the player's rollback allowance lands where a real save-then-load at that point would have left it), copies the snapshot cache to the new log, then calls `unfreeze()` — atomically replaces live game state with the captured state. |
+| `_tl_build_and_unfreeze` | `(roots, ctx, log_prefix, rollback_limit) → None (never returns)` | Shared tail of both unfreeze paths: forces `ctx.interacting = False`, builds a synthetic single-entry `RollbackLog` with `rollback_limit` set to the value passed in (captured at snapshot time, not hardcoded — `RollbackLog.rollback()` inside `unfreeze()` decrements it by 1 while consuming the entry, the same cost a real load pays, so the player's rollback allowance lands where a real save-then-load at that point would have left it), copies the snapshot index to the new log, sets `new_log.current`, then calls `unfreeze()` — atomically replaces live game state with the captured state. |
 | `_tl_unfreeze_legacy` | `(snap) → None (never returns)` | Handles pre-blob `{"roots": ..., "context": ...}` snaps: `copy.deepcopy`s both before use (Ren'Py's real `unfreeze()` aliases roots values directly into `store_dicts`, so without a copy, in-place mutation after the jump would corrupt the cached snapshot). Deepcopy failures propagate rather than falling back to live/aliased references — all-or-nothing, matching the capture-side principle. No historical `rollback_limit` was ever captured for these, so it falls back to `renpy.config.hard_rollback_limit`. Only serves stale, not-yet-revisited nodes — every revisit replaces the cache entry with the current live shape. |
-| `_tl_unfreeze_from_snapshot` | `(snap) → None (never returns)` | Dispatches on shape: `"context"` key present → legacy pre-blob shape → `_tl_unfreeze_legacy()`; otherwise the current live shape (`"roots"`/`"ctx"`/`"rollback_limit"`) → deep-copies `roots`/`ctx` fresh (roots may still share frozen references with other cache entries, so the live store must never end up aliased to a cache-owned object). Both converge on `_tl_build_and_unfreeze`. |
+| `_tl_unfreeze_from_snapshot` | `(snap) → None (never returns)` | Dispatches on shape: `"context"` key present → legacy pre-blob shape → `_tl_unfreeze_legacy()`; otherwise the current live shape (`"roots"`/`"ctx"`/`"rollback_limit"`) → deep-copies `roots`/`ctx` fresh (roots may still share frozen references with later captures, so the live store must never end up aliased to them). Both converge on `_tl_build_and_unfreeze`. |
 
 ---
 
@@ -76,7 +75,7 @@ Jump control: snapshot-primary, disk saves as backward-compat fallback. The only
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `_tl_save_no_screenshot` | `(slot) → None` | Writes a save with no screenshot: uses `include_screenshot=False, mutate_flag=False` on RenPy 8+; shadows `interface.get_screenshot` with a 1×1 black PNG on RenPy 7. `mutate_flag=False` skips `location.scan()` (directory listing) after save. Used for the recovery save. |
+| `_tl_save_no_screenshot` | `(slot) → None` | Writes a save with no screenshot: tries `include_screenshot=False, mutate_flag=False`; if `renpy.save()` lacks that argument (RenPy 7, older 8.x), shadows `interface.get_screenshot` with a 1×1 black PNG. `mutate_flag=False` skips `location.scan()` (directory listing) after save. Used for the recovery save. |
 | `_tl_pre_save_slot` | `(node_index, context, ast_key=None) → str` | Returns `_pre_{NNNN}_{hash6}` slot name; hash is MD5[:6] of `context[:node_index]` + optional `ast_key`. Used by disk fallback lookup. |
 | `_tl_find_pre_save` | `(node_index, context, ast_key=None, save_dir=None) → str or None` | Checks root savedir for a pre-save matching this node+context+ast_key; returns slot name or None. Used by `_find_slot` for backward compat. |
 | `_tl_save_slot` | `(node_index, context) → str` | Returns `_ch_{NNNN}_{hash6}` slot name. Used by `_find_slot` to read old checkpoint saves. |
@@ -279,9 +278,11 @@ Chapter metadata loading, deduplication, marker tracking, and timeline rollback.
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `_tl_load_chapters` | `() → dict` | Loads `chapters.json` from the mod directory; skips `_`-prefixed keys; deduplicates labels (first occurrence wins); returns `{chapter_name: end_label}`. |
+| `_tl_chapters_path` | `() → str` | First `chapters.json` found in: `Ren'Py Data/` beside `game/`, `config.savedir`, the mod folder. |
+| `_tl_load_chapters` | `() → dict` | Loads that file; skips `_`-prefixed keys; deduplicates labels (first occurrence wins); returns `{chapter_name: end_label}`. |
 | `_tl_dedup_chapters` | `(raw) → dict` | Deduplicates a `{chapter_name: end_label}` dict by dropping any chapter whose label has already appeared. |
 | `_tl_chapter_marker_exists` | `(markers, chapter, after_idx) → bool` | Returns True if a marker for `(chapter_name, after_index)` already exists in the list. |
+| `_tl_timeline_items` | `(history, markers, cols) → list` | Card rows and chapter dividers in order, placed by each marker's `after_index`; chapters without menus share a position and each keep a divider. |
 | `_tl_rollback_timeline` | `(history, context, markers, label, chapters) → (list, list, list)` | Rolls back history/context/markers to the state at the chapter end identified by label; returns originals unchanged if label not found. |
 
 ---
@@ -411,7 +412,8 @@ Store/persistent initialization, constants, logging, AST map build, and utility 
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `_tl_log` | `(msg) → None` | Appends msg with timestamp to `debug.txt` in the mod directory. |
+| `_tl_log` | `(msg) → None` | Appends msg to `debug.txt` in the mod folder. |
+| `_TL_MOD_PREFIX` | constant | Detected install folder relative to `game/`, with trailing `/`. Use it for every path into the mod; never hardcode the folder name. |
 | `_tl_runtime_cache_store` | `() → dict` | Returns the transient runtime cache dict hung on `renpy.game.script`; avoids polluting saveable store. |
 | `_tl_runtime_choice_returns` | `(node, create=False) → list or None` | Returns transient `ChoiceReturn` slots for a node keyed by `id(node)`; creates list if `create=True`. |
 | `_tl_count_locked_branches` | `() → int` | Counts globally locked branches by evaluating every descriptor in `persistent._tl_all_branch_descs` via `_tl_eval_seen_fn`. Called once per `timeline` screen open via screen `default _tl_locked_count`. |
@@ -495,11 +497,11 @@ Design tokens, color contrast helpers, styles, and hover gradient generation.
 
 **Font paths and FontGroups:**
 
-- `_tl_font_reg` — resolved regular font: `gui.text_font` if set, else `renpy-chronology-mod/fonts/Inter-Regular.ttf`
+- `_tl_font_reg` — resolved regular font: `gui.text_font` if set, else the bundled `fonts/Inter-Regular.ttf` under `_TL_MOD_PREFIX`
 - `_tl_font_bold` — resolved bold font: `gui.name_text_font` / `gui.interface_text_font` if set, else `Inter-Bold.ttf`
-- `_tl_make_fontgroup(base)` — builds a `FontGroup` with DejaVuSans overrides for six glyph ranges (· arrows ⎇ ✕ ▾ ●) before the base font catch-all; first-added range wins
-- `_tl_fontgroup` — `_tl_make_fontgroup(_tl_font_reg)`; used by `style tl_base` and `style tl_icon`
-- `_tl_bold_fontgroup` — `_tl_make_fontgroup(_tl_font_bold)`; used by `style tl_base_bold`
+- `_tl_make_fontgroup(base, fallback)` — DejaVuSans overrides for the glyph ranges, then the base font. A base that is itself a `FontGroup` is merged, not nested (nesting crashes rendering); `fallback` applies only if it has no default
+- `_tl_fontgroup` — `_tl_make_fontgroup` of `_tl_font_reg`; used by `style tl_base` and `style tl_icon`
+- `_tl_bold_fontgroup` — `_tl_make_fontgroup` of `_tl_font_bold`; used by `style tl_base_bold`
 
 **Functions:**
 
@@ -845,14 +847,17 @@ RenPy stub, `.rpy` loader, and shared production namespace for all test files.
 
 ### `tests/test_snapshot_cache.py`
 
-**What it tests:** `_tl_make_cache` snapshot-cache construction and `_freeze_roots` reference-sharing behavior.
+**What it tests:** `_tl_make_cache` snapshot-cache construction, `_freeze_roots` reference sharing, and file storage.
 
 **Run:** `pytest tests/test_snapshot_cache.py -v`
 
 | Class | Tests | Covers |
 |-------|-------|--------|
-| `TestMakeCache` | 4 | Returns `TLSnapshotCache` instance, menu/chapter are plain dict (not RevertableDict), menu/chapter start empty, `last_roots` starts None |
+| `TestMakeCache` | 2 | Returns `TLSnapshotCache` instance, `last_roots` starts None |
 | `TestFreezeRoots` | 6 | Immutable values shared by reference, unchanged mutable value reuses prior frozen copy, changed mutable value gets its own frozen copy, frozen copy never aliases the live object, new key not in prior snapshot gets frozen, first-ever capture has no prior snapshot |
+| `TestFileCache` | 5 | Round trip with a builtins-only index, older save keeps its own snapshot, tampered or missing file ignored, embedded cache migrated, size budget |
+
+`tests/test_chapters_path.py` (1 test) covers the `chapters.json` lookup order.
 
 ---
 
@@ -891,11 +896,11 @@ Tests RenPy-dependent behavior that cannot be run outside the engine.
 | `on_load` | 6 | `on_load` hook: stale replay state cleared, menu-branch and chapter-branch shadow path staging |
 | `interact_callback_var_flush` | 4 | Interact callback flushes pending variable-change notifications when enabled, discards silently when disabled |
 | `log_truncation` | 8 | Rollback log truncation for save: full save preserved before truncation, log correctly restored after, truncated save smaller than full |
-| `snapshot_cache_save_round_trip` | 10 | Writes a real save via `renpy.save()` to a private slot, reads the file back with raw `zipfile`/`pickle` (never `renpy.load()`), and asserts: exactly one `TLSnapshotCache` survives, menu/chapter counts match the live cache, every snapshot has the roots/ctx/rollback_limit shape, and no object shared by reference across cached snapshots carries divergent content at different appearances |
+| `snapshot_cache_save_round_trip` | 7 | Writes a real save to a private slot, reads it back with raw `zipfile`/`pickle` (never `renpy.load()`), and asserts: no embedded cache object, a plain-dict index matching the live cache, every indexed file loads |
 | `pre_save_slot` | 9 | Pre-save slot naming: hashed format, deterministic, distinct from post-choice slot, index/context sensitive |
 | `jump_uses_pre_save` | 5 | Jump-to-node uses the pre-save slot when available: `load_slot` set to the matching pre-save slot for the target index |
-| `cache_not_in_get_roots` | 9 | Snapshot cache lives on the log object, not inside roots; menu/chapter entries have valid roots, context, and resolvable labels |
-| `cache_transfer` | 4 | Snapshot cache transferred to a new `RollbackLog` on rollback: menu and chapter entries preserved |
+| `cache_not_in_get_roots` | 9 | Snapshot index is not inside roots; menu/chapter entries have valid roots, context, and resolvable labels |
+| `cache_transfer` | 1 | Snapshot index carried to a new `RollbackLog` |
 | `unfreeze_builds_rollback_log` | 10 | Unfreeze builds a valid `RollbackLog`/`Rollback` pair: field contract, `rollback_limit` legacy fallback, context copied not aliased |
 | `snapshot_ctx_isolation` | 6 | Repeated unfreeze calls on the same snapshot never share or mutate each other's decoded context |
 | `snapshot_roots_isolation` | 4 | Unfreeze returns a roots dict copy; mutating it never leaks back into the cached snapshot |
@@ -907,7 +912,7 @@ Tests RenPy-dependent behavior that cannot be run outside the engine.
 | `unfreeze_legacy_direct` | 14 | `_tl_unfreeze_legacy` (pre-blob deepcopy path) preserves its original behavior exactly, called directly; includes a hard-fail sub-test (a `threading.Lock()` value that cannot be deepcopied) asserting the exception propagates rather than falling back to a live/aliased reference |
 | `unfreeze_dispatch_routes_by_shape` | 4 | `_tl_unfreeze_from_snapshot` routes purely on shape — live-shaped snaps never touch `snap["context"]`, legacy-shaped snaps never touch a nonexistent `snap["ctx"]` |
 | `valid_snap_shapes` | 9 | `_valid_snap` (`tl_saveload_ren.py`) accepts both the live shape and the legacy shape, rejects everything else — enumerated case by case |
-| `snapshot_cache_mixed_shapes` | 8 | A cache holding both a legacy-shaped and a live-shaped entry at once (real post-upgrade state) retrieves and unfreezes both correctly through the public path, using `.menu`/`.chapter` attribute access |
+| `snapshot_cache_mixed_shapes` | 7 | A cache holding both a legacy-shaped and a live-shaped entry at once (real post-upgrade state) retrieves and unfreezes both correctly through the public path, using `.menu`/`.chapter` attribute access |
 | `snapshot_no_live_aliasing` | 3 | No cached snapshot shares an object reference with live game state |
 | `jump_staging` | 7 | Jump staging sets the `replaying` flag, `replay_target`, `replay_path` with `ast_key` entries, and a recovery slot |
 | `jump_empty_shadow` | 2 | Jumping to the last node produces no shadow path entries |

@@ -26,7 +26,7 @@ def _tl_cfg_dump_ast(labels=None, outfile=None):  # type: (Optional[List[str]], 
     """
     import renpy.ast as _rast
 
-    _moddir = os.path.join(renpy.config.gamedir, "renpy-chronology-mod")
+    _moddir = os.path.join(renpy.config.gamedir, _TL_MOD_PREFIX)
     if outfile is None:
         outfile = os.path.join(_moddir, "cfg", "full_ast.json")
 

@@ -121,8 +121,8 @@ def _tl_record_before(items):  # type: (list) -> Optional[dict]
     ast_key, location, node_type = _tl_resolve_node_location()
 
     ## Snapshot for synthetic jump — captured before the menu fires so get_roots()
-    ## does not yet include this node. Stored in renpy.game.log._tl_snapshot_cache
-    ## (not in the store) so it travels with every save without appearing in roots.
+    ## does not yet include this node. Written to a file in
+    ## the save folder; the save itself only records its name and hash.
     snap = None
     if not persistent._tl_replaying:
         try:
@@ -189,7 +189,10 @@ def _tl_record_before(items):  # type: (list) -> Optional[dict]
     node["img_name"] = _tl_resolve_img_name(ast_key, location)
     _tl_capture_thumb(node, ast_key)
 
-    _tl_history = _tl_history + [node]
+    ## In-place append. Replacing the list (`_tl_history + [node]`) makes every
+    ## Rollback keep its own full copy of the growing history, which is O(n^2)
+    ## inside the save. RevertableList.append() records only the delta.
+    _tl_history.append(node)
     if snap is not None:
         _tl_cache_menu_snapshot(node["index"], snap)
     _tl_node_count += 1
@@ -261,97 +264,124 @@ def _tl_replay_pick(n_index, items, path, target):  # type: (int, list, Optional
             return (chosen_index, choice_entry[1]) if choice_entry else None
     return None
 
-if not getattr(renpy.store.menu, "_tl_wrapped", False):
-    _tl_original_store_menu = renpy.store.menu
+_tl_menu_depth: list = [0]
 
-    def _tl_store_wrapper(items):
-        ## ── Replay interception ───────────────────────────────────────────
-        if persistent._tl_replaying:
-            node = _tl_pending[0]
-            if node is not None:
-                target  = persistent._tl_replay_target
-                path    = persistent._tl_replay_path or []
-                n_index = node["index"]
+def _tl_hook_store_menu():  # type: () -> None
+    """
+    Wrap store.menu unless it already carries the hook. Runs early, and again
+    after other scripts, which may have assigned their own menu function.
+    """
+    if getattr(renpy.store.menu, "_tl_wrapped", False):
+        return
+    inner = renpy.store.menu
 
-                if target and n_index == target["node_index"]:
-                    _tl_log("TL replay: arrived at node={} option={}".format(
-                        n_index, target["option_index"]))
-                    persistent._tl_replaying     = False
-                    persistent._tl_replay_path   = None
-                    persistent._tl_replay_target = None
-                    ## Always disable skip when replay ends — shadow_path stays set
-                    ## for the "Autoplay from here?" button, but the player must
-                    ## opt in manually. No automatic shadow replay activation.
-                    config.skipping = None
-                    renpy.save_persistent()
-
-                    _tl_populate_choice_returns(node, items)
-                    pick = _tl_replay_pick(n_index, items, path, target)
-                    if pick is not None:
-                        opt_index, value = pick
-                        _tl_pending[0] = None
-                        ## Stamp divergence marker if the jump chose a different option.
-                        ## node["chosen_index"] may be None when the save loaded is from
-                        ## before this node existed, so read the original choice from
-                        ## persistent._tl_replay_path which was snapshotted pre-load.
-                        orig_chosen = next(
-                            (e["chosen_index"] for e in path if e["index"] == n_index), None)
-                        _tl_record_after(node, chosen_index=opt_index)
-                        if orig_chosen is not None and opt_index != orig_chosen:
-                            node["_shadow_orig_chosen"] = orig_chosen
-                        ## Call value() rather than reading .value directly so
-                        ## ChoiceReturn.__call__ records this choice in
-                        ## persistent._chosen — required for get_chosen() to
-                        ## return True and dots to clear after replay.
-                        return value() if hasattr(value, "value") else value
-
-                else:
-                    pick = _tl_replay_pick(n_index, items, path, target)
-                    if pick is not None:
-                        chosen_index, value = pick
-                        _tl_populate_choice_returns(node, items)
-                        _tl_pending[0] = None
-                        _tl_record_after(node, chosen_index=chosen_index)
-                        return value() if hasattr(value, "value") else value
-
-        ## ── Normal flow ───────────────────────────────────────────────────
-        node = _tl_pending[0]
-        if node is not None:
-            _tl_populate_choice_returns(node, items)
-
-        rv = _tl_original_store_menu(items)
-
-        node = _tl_pending[0]
-        if node is not None and rv is not None:
-            chosen_index = _tl_choice_index_from_return_value(items, rv)
-
-            if chosen_index is not None:
-                _tl_record_after(node, chosen_index=chosen_index)
-            else:
-                _tl_log("TL choice resolve failed: node={} valid_opts={} rv_type={}".format(
-                    node.get("index"), len(_tl_valid_choice_entries(items)), type(rv).__name__))
-
-            ## Replay aid: consume shadow path entries when a matching menu is reached.
-            ## Discard all entries before the match + the match itself.
-            ## If the player chose differently, stamp _shadow_orig_chosen on the node
-            ## so the divergence marker can still display after the entry is gone.
-            if store._tl_shadow_path and node is not None:
-                try:
-                    remaining, diverged_ci, _ = _tl_consume_shadow_path(
-                        store._tl_shadow_path, node, node.get("chosen_index"))
-                    if remaining != store._tl_shadow_path:  ## matched — update path
-                        if diverged_ci is not None:
-                            node["_shadow_orig_chosen"] = diverged_ci
-                        store._tl_shadow_path = remaining
-                except Exception as e:
-                    _tl_log("TL shadow ERROR: node={} err={}".format(node.get("index"), e))
-
-            _tl_pending[0] = None
-
-        return rv
+    def _tl_store_wrapper(items, *args, **kwargs):
+        ## Forward extra arguments: a replacement may accept more than items.
+        ## A replacement may still call the earlier hook: record only once.
+        if _tl_menu_depth[0]:
+            return inner(items, *args, **kwargs)
+        _tl_menu_depth[0] += 1
+        try:
+            return _tl_store_menu(items, lambda i: inner(i, *args, **kwargs))
+        finally:
+            _tl_menu_depth[0] -= 1
 
     setattr(_tl_store_wrapper, "_tl_wrapped", True)
     renpy.store.menu = _tl_store_wrapper
+
+def _tl_store_menu(items, inner):
+    ## ── Replay interception ───────────────────────────────────────────
+    if persistent._tl_replaying:
+        node = _tl_pending[0]
+        if node is not None:
+            target  = persistent._tl_replay_target
+            path    = persistent._tl_replay_path or []
+            n_index = node["index"]
+
+            if target and n_index == target["node_index"]:
+                _tl_log("TL replay: arrived at node={} option={}".format(
+                    n_index, target["option_index"]))
+                persistent._tl_replaying     = False
+                persistent._tl_replay_path   = None
+                persistent._tl_replay_target = None
+                ## Always disable skip when replay ends — shadow_path stays set
+                ## for the "Autoplay from here?" button, but the player must
+                ## opt in manually. No automatic shadow replay activation.
+                config.skipping = None
+                renpy.save_persistent()
+
+                _tl_populate_choice_returns(node, items)
+                pick = _tl_replay_pick(n_index, items, path, target)
+                if pick is not None:
+                    opt_index, value = pick
+                    _tl_pending[0] = None
+                    ## Stamp divergence marker if the jump chose a different option.
+                    ## node["chosen_index"] may be None when the save loaded is from
+                    ## before this node existed, so read the original choice from
+                    ## persistent._tl_replay_path which was snapshotted pre-load.
+                    orig_chosen = next(
+                        (e["chosen_index"] for e in path if e["index"] == n_index), None)
+                    _tl_record_after(node, chosen_index=opt_index)
+                    if orig_chosen is not None and opt_index != orig_chosen:
+                        node["_shadow_orig_chosen"] = orig_chosen
+                    ## Call value() rather than reading .value directly so
+                    ## ChoiceReturn.__call__ records this choice in
+                    ## persistent._chosen — required for get_chosen() to
+                    ## return True and dots to clear after replay.
+                    return value() if hasattr(value, "value") else value
+
+            else:
+                pick = _tl_replay_pick(n_index, items, path, target)
+                if pick is not None:
+                    chosen_index, value = pick
+                    _tl_populate_choice_returns(node, items)
+                    _tl_pending[0] = None
+                    _tl_record_after(node, chosen_index=chosen_index)
+                    return value() if hasattr(value, "value") else value
+
+    ## ── Normal flow ───────────────────────────────────────────────────
+    node = _tl_pending[0]
+    if node is not None:
+        _tl_populate_choice_returns(node, items)
+
+    rv = inner(items)
+
+    node = _tl_pending[0]
+    if node is not None and rv is not None:
+        chosen_index = _tl_choice_index_from_return_value(items, rv)
+
+        if chosen_index is not None:
+            _tl_record_after(node, chosen_index=chosen_index)
+        else:
+            _tl_log("TL choice resolve failed: node={} valid_opts={} rv_type={}".format(
+                node.get("index"), len(_tl_valid_choice_entries(items)), type(rv).__name__))
+
+        ## Replay aid: consume shadow path entries when a matching menu is reached.
+        ## Discard all entries before the match + the match itself.
+        ## If the player chose differently, stamp _shadow_orig_chosen on the node
+        ## so the divergence marker can still display after the entry is gone.
+        if store._tl_shadow_path and node is not None:
+            try:
+                remaining, diverged_ci, _ = _tl_consume_shadow_path(
+                    store._tl_shadow_path, node, node.get("chosen_index"))
+                if remaining != store._tl_shadow_path:  ## matched — update path
+                    if diverged_ci is not None:
+                        node["_shadow_orig_chosen"] = diverged_ci
+                    store._tl_shadow_path = remaining
+            except Exception as e:
+                _tl_log("TL shadow ERROR: node={} err={}".format(node.get("index"), e))
+
+        _tl_pending[0] = None
+
+    return rv
+
+_tl_hook_store_menu()
+
+
+"""renpy
+init 999 python:
+"""
+_tl_hook_store_menu()
 
 
 """renpy
@@ -490,8 +520,5 @@ if _tl_chapters and hasattr(config, "label_callbacks"):
             {"chapter_name": chapter, "end_label": label_name,
                 "after_index": after_idx}
         ]
-        ## Mark the last history node — ties divider position to a specific node
-        if store._tl_history:
-            store._tl_history[-1]["chapter_end"] = chapter
         _tl_log("TL chapter end: '{}' after_index={}".format(chapter, after_idx))
     config.label_callbacks.append(_tl_chapter_label_cb)

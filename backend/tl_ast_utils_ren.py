@@ -66,15 +66,14 @@ def _tl_is_game_file(f):  # type: (str) -> bool
     """
     True if f is a game script path — not a RenPy internal and not this mod.
     RenPy stores filenames relative to game/; internals start with 'renpy/'.
-    All mod files (including timeline_*_ren.py) live under renpy-chronology-mod/
-    so the mod-dir check covers them too.
-    Single canonical check: update here when the mod directory name changes.
+    Mod files are recognised by the detected install folder.
     """
-    return (
-        bool(f)
-        and not f.startswith("renpy/")
-        and "renpy-chronology-mod" not in f
-    )
+    if not f or f.startswith("renpy/"):
+        return False
+    if _TL_MOD_PREFIX:
+        return "/" + _TL_MOD_PREFIX not in "/" + f
+    ## Unpacked straight into game/: go by the mod's file names.
+    return not f.rpartition("/")[2].startswith(("timeline_", "tl_"))
 
 def _tl_walk_ast_blocks(nodes, visitor_fn, initial_state=None):  # type: (list, Callable, Any) -> None
     """

@@ -7,6 +7,23 @@ that is present in the codebase but not yet committed.
 
 ## Unreleased
 
+### Snapshot cache moved out of save files
+
+- **`backend/tl_snapshot_cache_ren.py`** — snapshots are written to `<savedir>/_tl_cache/`; the save keeps a builtins-only index, so it loads without the mod. Embedded caches from older versions are migrated on load.
+- **`timeline_hooks_ren.py`** — `_tl_history` is appended to rather than rebuilt, so rollback no longer keeps a full copy per menu.
+
+### Fixes
+
+- Chapter dividers are placed from the chapter markers, so chapters without menus no longer overwrite each other's dividers or push them out of order.
+- The `store.menu` hook is re-applied at `init 1500` if another script replaced it, without recording a choice twice.
+- A `FontGroup` game font is merged instead of nested (`TypeError: argument of type 'FontGroup' is not iterable`).
+- The mod folder is detected (`_TL_MOD_PREFIX`), so renaming it no longer breaks fonts, `chapters.json`, `debug.txt` or game-file filtering.
+- Saving works where `renpy.save()` has no `include_screenshot`, and jumps no longer fail on the missing `log.current` (seen on Ren'Py 8.1.3).
+
+### `chapters.json` can live with the game
+
+Looked up in `Ren'Py Data/` beside `game/`, then the save folder, then the mod folder.
+
 ### Fix: `ScriptError: could not find label ''` crash on chapter divider click after rpyc replacement
 
 Two bugs combined. When rpyc files are replaced, `TLSnapshotCache` is unavailable at pickle deserialization time, so `renpy.game.log._tl_snapshot_cache` comes back as a plain `dict`. `_tl_get_snapshot_cache()` and `_tl_init_snapshot_cache()` both used `hasattr`, passing the stale `dict` through silently. `_tl_get_chapter_snapshot()` then called `cache.get_chapter(label)` on that `dict`, raising `AttributeError`. `_tl_jump`'s outer `except` caught this and called `_tl_clear_replay_state()`, leaving `_tl_chap_end_slot` empty and `_tl_label_jump` still `""`. The dispatch label `_tl_do_chap_end_jump` had an unconditional `else:` branch that fired `renpy.jump(_tl_label_jump)` — `renpy.jump("")` → `ScriptError: could not find label ''`.

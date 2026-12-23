@@ -45,6 +45,8 @@ if TYPE_CHECKING:
         _TL_PLAIN_DICT,
         _tl_make_cache,
         _tl_get_snapshot_cache,
+        _tl_snap_index,
+        _tl_read_snap,
         _tl_capture_snapshot,
         _tl_get_menu_snapshot,
         _tl_transfer_snapshot_cache,
@@ -1006,16 +1008,9 @@ def _tl_test_log_truncation(r: _TLTestResults) -> None:
 
 def _tl_test_snapshot_cache_save_round_trip(r: _TLTestResults) -> None:
     """
-    Writes a real save to disk with renpy.save() and reads the resulting
-    file back with plain zipfile/pickle (never renpy.load() — that would
-    replace the live store and jump execution, which a test running mid-
-    game must not do). Verifies what Ren'Py's own pickler actually did to
-    the snapshot cache: exactly one TLSnapshotCache survives the round
-    trip, its menu/chapter counts match the live cache, every snapshot
-    keeps the roots/ctx/rollback_limit shape, and — the check that matters
-    most — no object shared by reference across multiple cached snapshots
-    comes back with different content at different appearances (which
-    would mean something mutated a supposedly-frozen value in place).
+    Writes a real save and reads it back with zipfile/pickle (never
+    renpy.load(), which would replace the live store). The save must carry
+    only the plain index, and every indexed file must be loadable.
     """
     s = "snapshot_cache_save_round_trip"
     import os, zipfile, pickle
@@ -1057,53 +1052,22 @@ def _tl_test_snapshot_cache_save_round_trip(r: _TLTestResults) -> None:
                     type(top).__name__, type(roots).__name__, type(log_obj).__name__,
                     repr(roots)[:200]))
 
-        cache = getattr(log_obj, "_tl_snapshot_cache", None)
-        r.check(s, "unpickled log carries a snapshot cache", cache is not None)
-        if cache is None:
+        r.check(s, "save embeds no snapshot cache object",
+                not hasattr(log_obj, "_tl_snapshot_cache"))
+        index = getattr(log_obj, "_tl_snap_index", None)
+        r.check(s, "save carries a plain-dict index",
+                type(index) is _TL_PLAIN_DICT)
+        if index is None:
             return
 
-        r.check(s, "unpickled cache is a single TLSnapshotCache",
-                type(cache).__name__ == "TLSnapshotCache")
-        r.check(s, "menu count matches live cache",
-                len(cache.menu) == len(live_cache.menu),
-                "got {} expected {}".format(len(cache.menu), len(live_cache.menu)))
-        r.check(s, "chapter count matches live cache",
-                len(cache.chapter) == len(live_cache.chapter),
-                "got {} expected {}".format(len(cache.chapter), len(live_cache.chapter)))
-
-        all_snaps = list(cache.menu.values()) + list(cache.chapter.values())
-        malformed = [
-            snap for snap in all_snaps
-            if not isinstance(snap, _TL_PLAIN_DICT) or "roots" not in snap
+        r.check(s, "menu keys match live cache",
+                sorted(index["menu"]) == sorted(live_cache.menu.keys()))
+        unreadable = [
+            k for k, entry in index["menu"].items()
+            if not (_tl_read_snap(entry) or {}).get("roots")
         ]
-        detail = "{} malformed snapshot(s)".format(len(malformed))
-        if malformed:
-            first = malformed[0]
-            detail += "; first: type={} keys={} repr={}".format(
-                type(first).__name__,
-                list(first.keys()) if isinstance(first, _TL_PLAIN_DICT) else None,
-                repr(first)[:200])
-        r.check(s, "every unpickled snapshot has a roots dict", not malformed, detail)
-
-        ## Mutation-after-freeze check: every object id shared across
-        ## snapshots must carry identical content everywhere it appears.
-        id_to_bytes = {}
-        mismatches  = []
-        for snap in all_snaps:
-            for key, value in snap.get("roots", {}).items():
-                try:
-                    value_bytes = pickle.dumps(value, protocol=2)
-                except Exception:
-                    continue
-                vid = id(value)
-                if vid in id_to_bytes:
-                    if id_to_bytes[vid] != value_bytes:
-                        mismatches.append(key)
-                else:
-                    id_to_bytes[vid] = value_bytes
-        r.check(s, "no shared object has divergent content across snapshots",
-                not mismatches,
-                "mismatched keys: {}".format(mismatches[:5]))
+        r.check(s, "every saved menu entry loads from disk",
+                not unreadable, "unreadable: {}".format(unreadable[:5]))
 
     except Exception as e:
         r.check(s, "no exception", False, str(e))
@@ -1211,15 +1175,12 @@ def _tl_test_cache_not_in_get_roots(r: _TLTestResults) -> None:
         import renpy.compat.pickle as _tl_pickle
         return snap.get("roots"), _tl_pickle.loads(snap.get("ctx"))
 
-    cache = getattr(renpy.game.log, "_tl_snapshot_cache", None)
-    r.check(s, "cache exists on log", cache is not None,
+    cache = _tl_get_snapshot_cache()
+    r.check(s, "cache has entries", len(cache.menu) > 0,
             "play through a menu first")
-    if cache is None:
-        return
-
     roots = renpy.game.log.get_roots()
-    r.check(s, "store._tl_snapshot_cache not in roots",
-            "store._tl_snapshot_cache" not in roots)
+    r.check(s, "no snapshot index in roots",
+            "store._tl_snap_index" not in roots)
     r.check(s, "cache object not a root value",
             not any(v is cache for v in roots.values()))
 
@@ -1258,8 +1219,8 @@ def _tl_test_cache_not_in_get_roots(r: _TLTestResults) -> None:
 
 def _tl_test_cache_transfer(r: _TLTestResults) -> None:
     """
-    _tl_transfer_snapshot_cache copies the cache from renpy.game.log to a
-    fresh RollbackLog so it survives synthetic jumps (which replace the log).
+    _tl_transfer_snapshot_cache carries the index to a fresh RollbackLog so it
+    survives synthetic jumps (which replace the log).
     """
     s = "cache_transfer"
     try:
@@ -1268,28 +1229,11 @@ def _tl_test_cache_transfer(r: _TLTestResults) -> None:
         r.check(s, "skipped: no renpy.rollback", True)
         return
 
-    saved_cache = getattr(renpy.game.log, "_tl_snapshot_cache", None)
-    fake_cache  = _tl_make_cache()
-    fake_cache.menu[99]          = "sentinel"
-    fake_cache.chapter["lbl99"]  = "sentinel2"
-    renpy.game.log._tl_snapshot_cache = fake_cache
-
-    try:
-        new_log = rb_mod.RollbackLog()
-        _tl_transfer_snapshot_cache(new_log)
-        transferred = getattr(new_log, "_tl_snapshot_cache", None)
-        r.check(s, "cache copied to new_log", transferred is fake_cache)
-        r.check(s, "menu entry preserved",
-                transferred is not None and
-                transferred.menu.get(99) == "sentinel")
-        r.check(s, "chapter entry preserved",
-                transferred is not None and
-                transferred.chapter.get("lbl99") == "sentinel2")
-    finally:
-        if saved_cache is not None:
-            renpy.game.log._tl_snapshot_cache = saved_cache
-        elif hasattr(renpy.game.log, "_tl_snapshot_cache"):
-            del renpy.game.log._tl_snapshot_cache
+    index   = _tl_snap_index()
+    new_log = rb_mod.RollbackLog()
+    _tl_transfer_snapshot_cache(new_log)
+    r.check(s, "index carried to new_log",
+            getattr(new_log, "_tl_snap_index", None) is index)
 
 
 def _tl_test_unfreeze_builds_rollback_log(r: _TLTestResults) -> None:
@@ -1959,11 +1903,9 @@ def _tl_test_snapshot_no_live_aliasing(r: _TLTestResults) -> None:
         _tl_rollback.StoreDeleted,
     )
 
-    cache = getattr(renpy.game.log, "_tl_snapshot_cache", None)
-    r.check(s, "cache exists on log", cache is not None,
+    cache = _tl_get_snapshot_cache()
+    r.check(s, "cache has entries", len(cache.menu) > 0,
             "play through a menu first")
-    if cache is None:
-        return
 
     entries = [snap for snap in cache.menu.values() if "roots" in snap and "ctx" in snap]
     entries += [snap for snap in cache.chapter.values() if "roots" in snap and "ctx" in snap]

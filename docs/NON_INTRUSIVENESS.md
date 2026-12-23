@@ -68,6 +68,7 @@ store.menu         = _tl_store_wrapper
 - Both originals are saved before replacement.
 - `_tl_exports_wrapper` calls `_tl_orig_exports_menu(...)` and returns its result unchanged.
 - `_tl_store_wrapper` calls `_tl_orig_store_menu(...)` and returns its result unchanged.
+- If another script has replaced `store.menu` by `init 999`, it is wrapped again; a depth guard means a replacement that still calls the earlier hook records each choice once.
 - The `hooks` in-game test suite verifies both wrappers are applied exactly once.
 
 ## Config mutations
