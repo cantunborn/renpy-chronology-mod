@@ -2,7 +2,7 @@
 Tests for tl_saveload_ren.py — save slot, pre-save slot, find_pre_save, find_slot, validate history.
 Run: pytest tests/test_saveload.py -v
 """
-import os, sys, tempfile
+import os, sys, tempfile, types
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from conftest import _rpy_ns, _tl_validate_history, _store as _conftest_store
 
@@ -11,6 +11,7 @@ _tl_pre_save_slot      = _rpy_ns["_tl_pre_save_slot"]
 _tl_find_pre_save      = _rpy_ns["_tl_find_pre_save"]
 _find_slot             = _rpy_ns["_find_slot"]
 _tl_chap_end_slot_name = _rpy_ns["_tl_chap_end_slot_name"]
+_tl_save_no_screenshot = _rpy_ns["_tl_save_no_screenshot"]
 _renpy                 = _rpy_ns["renpy"]
 
 
@@ -489,6 +490,36 @@ class TestFindSlot:
             _touch(d, pre0 + "-LT1.save")
             _touch(d, chk1 + "-LT1.save")
             assert _find_slot(2, hist, ctx) == chk1
+
+
+# =============================================================================
+# _tl_save_no_screenshot
+# =============================================================================
+
+class TestSaveNoScreenshot:
+    """Uses include_screenshot only when renpy.save actually accepts it."""
+
+    def setup_method(self):
+        self._old_save = _renpy.save
+        _renpy.game.interface = types.SimpleNamespace()
+        self.calls = []
+
+    def teardown_method(self):
+        _renpy.save = self._old_save
+
+    def test_save_with_include_screenshot(self):
+        def save(slotname, extra_info="", mutate_flag=False, include_screenshot=True):
+            self.calls.append(include_screenshot)
+        _renpy.save = save
+        _tl_save_no_screenshot("slot")
+        assert self.calls == [False]
+
+    def test_save_without_include_screenshot(self):
+        def save(slotname, extra_info="", mutate_flag=False):
+            self.calls.append(slotname)
+        _renpy.save = save
+        _tl_save_no_screenshot("slot")
+        assert self.calls == ["slot"]
 
 
 if __name__ == "__main__":

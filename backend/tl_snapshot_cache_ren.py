@@ -253,6 +253,9 @@ def _tl_build_and_unfreeze(roots, ctx, log_prefix, rollback_limit):  # type: (di
     if hasattr(rb, "not_greedy"):
         rb.not_greedy = True
     new_log.log            = [rb]
+    # Ren'Py 7.4-8.1 rollback() calls suspend_checkpointing() first, which writes
+    # self.current.not_greedy; RollbackLog() leaves current=None.
+    new_log.current        = rb
     new_log.rollback_limit = rollback_limit
 
     _tl_transfer_snapshot_cache(new_log)

@@ -7,6 +7,23 @@ that is present in the codebase but not yet committed.
 
 ## Unreleased
 
+### Test: `snapshot_no_live_aliasing` no longer flags deeply immutable live values
+
+On Ren'Py 8.1.3, 56 of 57 snapshots were flagged as leaks. The shared object was `store._tl_route_hover_pos`, an all-int tuple `(370, 142)`. `deepcopy` returns such tuples as-is, and later gameplay can't mutate them. New helper `tl_deeply_immutable` (`timeline_tests_ren.py`) drops tuple/frozenset live roots whose items are all excluded leaf types. A tuple holding a list is still checked.
+
+### Fix: every snapshot jump failed on Ren'Py 8.1 with `'NoneType' object has no attribute 'not_greedy'`
+
+`_tl_build_and_unfreeze` builds a fresh `RollbackLog`, whose `current` is None. On Ren'Py 8.1, `RollbackLog.rollback()` (run inside `unfreeze()`) first calls `suspend_checkpointing(False)`, which writes `self.current.not_greedy = True`. Checked in the SDKs: 7.4.8, 7.5.3 and 8.0.3 call it, but their `suspend_checkpointing` doesn't touch `current`. 7.7+ and 8.2+ no longer call it from `rollback()`. So only 8.1 crashed.
+
+- **`backend/tl_snapshot_cache_ren.py`** — `_tl_build_and_unfreeze` sets `new_log.current = rb`, the synthetic entry. Harmless on other versions.
+
+### Fix: every mod save failed on Ren'Py 8.0/8.1 with `unexpected keyword argument 'include_screenshot'`
+
+`_tl_save_no_screenshot` passed `include_screenshot=False` whenever the major version was 8 or more. That parameter arrived in Ren'Py 7.7.0/8.2.0 (renpy commit `4706495e17`), so 8.0 and 8.1 rejected it. On MILFGAMES (8.1.3), every `_ch_start`, recovery and pre-save failed, so menu jumps failed too.
+
+- **`backend/tl_saveload_ren.py`** — `_tl_save_no_screenshot` now checks `renpy.save.__code__` for `include_screenshot` instead of the version. Builds without it use the screenshot override. 7.7/7.8 now use the parameter directly.
+- **`tests/test_saveload.py`** — added `TestSaveNoScreenshot`: one case with the parameter, one without.
+
 ### Fix: `ScriptError: could not find label ''` crash on chapter divider click after rpyc replacement
 
 Two bugs combined. When rpyc files are replaced, `TLSnapshotCache` is unavailable at pickle deserialization time, so `renpy.game.log._tl_snapshot_cache` comes back as a plain `dict`. `_tl_get_snapshot_cache()` and `_tl_init_snapshot_cache()` both used `hasattr`, passing the stale `dict` through silently. `_tl_get_chapter_snapshot()` then called `cache.get_chapter(label)` on that `dict`, raising `AttributeError`. `_tl_jump`'s outer `except` caught this and called `_tl_clear_replay_state()`, leaving `_tl_chap_end_slot` empty and `_tl_label_jump` still `""`. The dispatch label `_tl_do_chap_end_jump` had an unconditional `else:` branch that fired `renpy.jump(_tl_label_jump)` — `renpy.jump("")` → `ScriptError: could not find label ''`.

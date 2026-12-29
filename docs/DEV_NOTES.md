@@ -50,7 +50,7 @@ The cache is a **reference-sharing / persistent-data-structure** design: it owns
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `_tl_build_and_unfreeze` | `(roots, ctx, log_prefix, rollback_limit) → None (never returns)` | Shared tail of both unfreeze paths: forces `ctx.interacting = False`, builds a synthetic single-entry `RollbackLog` with `rollback_limit` set to the value passed in (captured at snapshot time, not hardcoded — `RollbackLog.rollback()` inside `unfreeze()` decrements it by 1 while consuming the entry, the same cost a real load pays, so the player's rollback allowance lands where a real save-then-load at that point would have left it), copies the snapshot cache to the new log, then calls `unfreeze()` — atomically replaces live game state with the captured state. |
+| `_tl_build_and_unfreeze` | `(roots, ctx, log_prefix, rollback_limit) → None (never returns)` | Shared tail of both unfreeze paths: forces `ctx.interacting = False`, builds a synthetic single-entry `RollbackLog` with `rollback_limit` set to the value passed in (captured at snapshot time, not hardcoded — `RollbackLog.rollback()` inside `unfreeze()` decrements it by 1 while consuming the entry, the same cost a real load pays, so the player's rollback allowance lands where a real save-then-load at that point would have left it), sets `new_log.current` to the synthetic entry (Ren'Py 8.1's `rollback()` calls `suspend_checkpointing()`, which writes `self.current.not_greedy`; a fresh `RollbackLog` has `current = None`), copies the snapshot cache to the new log, then calls `unfreeze()` — atomically replaces live game state with the captured state. |
 | `_tl_unfreeze_legacy` | `(snap) → None (never returns)` | Handles pre-blob `{"roots": ..., "context": ...}` snaps: `copy.deepcopy`s both before use (Ren'Py's real `unfreeze()` aliases roots values directly into `store_dicts`, so without a copy, in-place mutation after the jump would corrupt the cached snapshot). Deepcopy failures propagate rather than falling back to live/aliased references — all-or-nothing, matching the capture-side principle. No historical `rollback_limit` was ever captured for these, so it falls back to `renpy.config.hard_rollback_limit`. Only serves stale, not-yet-revisited nodes — every revisit replaces the cache entry with the current live shape. |
 | `_tl_unfreeze_from_snapshot` | `(snap) → None (never returns)` | Dispatches on shape: `"context"` key present → legacy pre-blob shape → `_tl_unfreeze_legacy()`; otherwise the current live shape (`"roots"`/`"ctx"`/`"rollback_limit"`) → deep-copies `roots`/`ctx` fresh (roots may still share frozen references with other cache entries, so the live store must never end up aliased to a cache-owned object). Both converge on `_tl_build_and_unfreeze`. |
 
@@ -76,7 +76,7 @@ Jump control: snapshot-primary, disk saves as backward-compat fallback. The only
 
 | Function | Signature | Description |
 |----------|-----------|-------------|
-| `_tl_save_no_screenshot` | `(slot) → None` | Writes a save with no screenshot: uses `include_screenshot=False, mutate_flag=False` on RenPy 8+; shadows `interface.get_screenshot` with a 1×1 black PNG on RenPy 7. `mutate_flag=False` skips `location.scan()` (directory listing) after save. Used for the recovery save. |
+| `_tl_save_no_screenshot` | `(slot) → None` | Writes a save with no screenshot: uses `include_screenshot=False, mutate_flag=False` when `renpy.save`'s signature has `include_screenshot` (Ren'Py 7.7.0/8.2.0+, renpy commit `4706495e17`); otherwise shadows `interface.get_screenshot` with a 1×1 black PNG. Checked via `renpy.save.__code__` (not the version, not `inspect.signature`, which Python 2 lacks). `mutate_flag=False` skips `location.scan()` (directory listing) after save. Used for the recovery save. |
 | `_tl_pre_save_slot` | `(node_index, context, ast_key=None) → str` | Returns `_pre_{NNNN}_{hash6}` slot name; hash is MD5[:6] of `context[:node_index]` + optional `ast_key`. Used by disk fallback lookup. |
 | `_tl_find_pre_save` | `(node_index, context, ast_key=None, save_dir=None) → str or None` | Checks root savedir for a pre-save matching this node+context+ast_key; returns slot name or None. Used by `_find_slot` for backward compat. |
 | `_tl_save_slot` | `(node_index, context) → str` | Returns `_ch_{NNNN}_{hash6}` slot name. Used by `_find_slot` to read old checkpoint saves. |
@@ -638,7 +638,7 @@ RenPy stub, `.rpy` loader, and shared production namespace for all test files.
 
 ### `tests/test_saveload.py`
 
-**What it tests:** Save slot naming, pre-save slot naming, pre-save file lookup, `_find_slot` tier logic, and history validation.
+**What it tests:** Save slot naming, pre-save slot naming, pre-save file lookup, `_find_slot` tier logic, history validation, and no-screenshot save dispatch.
 
 **Run:** `pytest tests/test_saveload.py -v`
 
@@ -651,6 +651,7 @@ RenPy stub, `.rpy` loader, and shared production namespace for all test files.
 | `TestFindPreSave` | 9 | LT1 extension, plain extension, wrong hash, wrong index, slot-not-path, ast_key match/mismatch |
 | `TestSalvageAstKeys` | 4 | Stale node rematched, valid node skipped, no candidate unmatched, restamp clears img_name |
 | `TestFindSlot` | 8 | Tier 1 exact pre-save, Tier 2 pre-save walk, Tier 2 checkpoint, closest-wins priority, chapter-end marker, `_ch_start` fallback, no saves returns None |
+| `TestSaveNoScreenshot` | 2 | `renpy.save` with `include_screenshot` gets `False`; without it, falls back to the screenshot override (no `TypeError`) |
 
 ---
 
@@ -908,7 +909,7 @@ Tests RenPy-dependent behavior that cannot be run outside the engine.
 | `unfreeze_dispatch_routes_by_shape` | 4 | `_tl_unfreeze_from_snapshot` routes purely on shape — live-shaped snaps never touch `snap["context"]`, legacy-shaped snaps never touch a nonexistent `snap["ctx"]` |
 | `valid_snap_shapes` | 9 | `_valid_snap` (`tl_saveload_ren.py`) accepts both the live shape and the legacy shape, rejects everything else — enumerated case by case |
 | `snapshot_cache_mixed_shapes` | 8 | A cache holding both a legacy-shaped and a live-shaped entry at once (real post-upgrade state) retrieves and unfreezes both correctly through the public path, using `.menu`/`.chapter` attribute access |
-| `snapshot_no_live_aliasing` | 3 | No cached snapshot shares an object reference with live game state |
+| `snapshot_no_live_aliasing` | 3 | No cached snapshot shares an object reference with live game state. Deeply immutable live roots (all-immutable tuples/frozensets, via `tl_deeply_immutable`) are skipped |
 | `jump_staging` | 7 | Jump staging sets the `replaying` flag, `replay_target`, `replay_path` with `ast_key` entries, and a recovery slot |
 | `jump_empty_shadow` | 2 | Jumping to the last node produces no shadow path entries |
 | `cancel_jump` | 6 | Canceling a jump clears all replay state and returns the recovery slot as the load slot |

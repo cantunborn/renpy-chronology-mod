@@ -24,6 +24,7 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from typing import Any, Tuple
     import renpy  # type-check-only; injected into store namespace at runtime
     from renpy import persistent, config, store
     from tl_ast_utils_ren import _tl_is_game_file  # type-check-only; injected into store namespace at runtime
@@ -58,6 +59,25 @@ if TYPE_CHECKING:
 """renpy
 screen _tl_test_runner():
     key "tl_run_tests" action Function(_tl_run_tests)
+"""
+
+"""renpy
+## Probe for tl_test_engine_hooks_probe: one if (second branch taken), one
+## python line, one menu (first option locked, so the auto-pick is deterministic).
+label tl_probe_engine_hooks:
+    if tl_probe_value < 0:
+        pass
+    elif tl_probe_value == 1:
+        pass
+    else:
+        pass
+    $ tl_probe_value = tl_probe_value + 5
+    menu:
+        "Probe locked" if False:
+            pass
+        "Probe open":
+            pass
+    return
 """
 
 """renpy
@@ -286,6 +306,148 @@ def _tl_test_hooks_wired(r: _TLTestResults) -> None:
     r.check(s, "exports.menu not double-wrapped",
         not getattr(getattr(renpy.exports.menu, "__wrapped__", None),
                     "_tl_wrapped", False))
+
+
+def tl_test_patches_survive_reload(r: _TLTestResults) -> None:
+    """Engine patches must still work after Shift+R wipes the store.
+
+    Reload clears store globals but keeps class attributes and may restore
+    module functions, so the installed patches outlive the store they were
+    defined in. Simulate that by rebuilding each patch with empty globals:
+    a reload-safe patch falls through to the Ren'Py original (which fails
+    harmlessly on the sentinel); an unsafe one raises NameError."""
+    import builtins
+    import types
+    s = "patches_survive_reload"
+    targets = [
+        ("renpy.ast.Python.execute", vars(renpy.ast.Python).get("execute")),
+        ("renpy.ast.If.execute",     vars(renpy.ast.If).get("execute")),
+        ("renpy.exports.menu",       renpy.exports.menu),
+    ]
+    for name, patch in targets:
+        wiped = types.FunctionType(patch.__code__, {"__builtins__": builtins},
+                                   patch.__name__, patch.__defaults__, patch.__closure__)
+        error = None
+        try:
+            wiped(object())
+        except NameError as e:
+            error = e
+        except Exception:
+            pass
+        r.check(s, name + " works with wiped store", error is None,
+                "" if error is None else repr(error))
+
+
+def tl_test_engine_hooks_probe(r: _TLTestResults) -> None:
+    """Prototype of the patch-free hooks from REWRITE.md "Engine Integration".
+
+    Runs tl_probe_engine_hooks in a new context with test-only hooks:
+    - "if": statement callback evaluates the taken branch itself
+    - "python": statement callback (pre) + config.python_callbacks (post)
+    - menu A: store.menu wrapper sees filtered items and the return value
+    - menu B: "menu*" statement callback + next-statement choice resolution
+    The mod's own exports.menu wrapper is bypassed so no history node is made."""
+    s = "engine_hooks_probe"
+    if persistent._tl_replaying:
+        r.check(s, "skipped: jump replay active", True)
+        return
+
+    seen = {"ifs": [], "py_pairs": [], "menu_calls": [], "menu_stmt": None,
+            "after_menu": None, "errors": []}
+    py_stack = []
+    probe_file = "timeline_tests"
+
+    def current_node():
+        name = renpy.game.context().current
+        return renpy.game.script.lookup(name) if name is not None else None
+
+    def on_statement(name):
+        try:
+            if renpy.game.context().init_phase:
+                return
+            node = current_node()
+            in_probe = node is not None and probe_file in (node.filename or "")
+            if name == "python":
+                ## Always push so pre/post stay paired with python_callbacks.
+                py_stack.append((node, getattr(store, "tl_probe_value", None)) if in_probe else None)
+                return
+            if node is None or not in_probe:
+                return
+            if seen["menu_stmt"] is not None and seen["after_menu"] is None:
+                seen["after_menu"] = renpy.game.context().current
+            if name == "if":
+                taken = None
+                for index, (condition, block) in enumerate(node.entries):
+                    if renpy.python.py_eval(condition):
+                        taken = index
+                        break
+                seen["ifs"].append((type(node).__name__, taken))
+            elif name.startswith("menu"):
+                seen["menu_stmt"] = node
+        except Exception as e:
+            seen["errors"].append("statement {}: {!r}".format(name, e))
+
+    def on_python_done():
+        try:
+            if not py_stack:
+                seen["errors"].append("python_callbacks without a pre entry")
+                return
+            entry = py_stack.pop()
+            if entry is not None:
+                node, before = entry
+                seen["py_pairs"].append((type(node).__name__, before, getattr(store, "tl_probe_value", None)))
+        except Exception as e:
+            seen["errors"].append("python post: {!r}".format(e))
+
+    inner_menu = renpy.store.menu
+    def probe_menu(items):
+        node = current_node()
+        rv = inner_menu(items)
+        seen["menu_calls"].append((type(node).__name__ if node else None,
+                                   [item[0] for item in items if item[1] is not None], rv))
+        return rv
+
+    saved_exports_menu = renpy.exports.menu
+    saved_delay = config.auto_choice_delay
+    saved_include_disabled = config.menu_include_disabled
+    run_error = None
+    setattr(store, "tl_probe_value", 1)
+    config.statement_callbacks.append(on_statement)
+    config.python_callbacks.append(on_python_done)
+    renpy.store.menu = probe_menu
+    renpy.exports.menu = getattr(store, "_tl_original_exports_menu", saved_exports_menu)
+    config.auto_choice_delay = 0.05
+    config.menu_include_disabled = False
+    try:
+        renpy.call_in_new_context("tl_probe_engine_hooks")
+    except Exception as e:
+        run_error = e
+    finally:
+        config.statement_callbacks.remove(on_statement)
+        config.python_callbacks.remove(on_python_done)
+        renpy.store.menu = inner_menu
+        renpy.exports.menu = saved_exports_menu
+        config.auto_choice_delay = saved_delay
+        config.menu_include_disabled = saved_include_disabled
+        if hasattr(store, "tl_probe_value"):
+            delattr(store, "tl_probe_value")
+
+    r.check(s, "probe label ran", run_error is None, repr(run_error))
+    r.check(s, "hooks raised nothing", not seen["errors"], "; ".join(seen["errors"]))
+    r.check(s, "if: callback saw If node, branch 1 taken",
+            seen["ifs"] == [("If", 1)], repr(seen["ifs"]))
+    r.check(s, "python: pre/post pair saw 1 -> 6",
+            seen["py_pairs"] == [("Python", 1, 6)], repr(seen["py_pairs"]))
+    r.check(s, "python: stack balanced after run", not py_stack, repr(py_stack))
+    r.check(s, "menu A: store.menu saw Menu node, open option only, returned index 1",
+            seen["menu_calls"] == [("Menu", ["Probe open"], 1)], repr(seen["menu_calls"]))
+    menu_node = seen["menu_stmt"]
+    expected_next = menu_node.items[1][2][0].name if menu_node is not None else None
+    r.check(s, "menu B: menu statement seen",
+            type(menu_node).__name__ == "Menu", repr(menu_node))
+    r.check(s, "menu B: next statement is chosen block start",
+            menu_node is not None and seen["after_menu"] == expected_next,
+            "next={!r} expected={!r}".format(seen["after_menu"], expected_next))
 
 
 def _tl_test_save_slot(r: _TLTestResults) -> None:
@@ -1331,6 +1493,32 @@ def _tl_test_unfreeze_builds_rollback_log(r: _TLTestResults) -> None:
             r.check(s, "no exception", False, str(e))
 
 
+def _tl_test_unfreeze_sets_log_current(r: _TLTestResults) -> None:
+    """
+    The synthetic RollbackLog must have current set to its only entry.
+    Ren'Py 7.4-8.1 RollbackLog.rollback() calls suspend_checkpointing() first,
+    which writes self.current.not_greedy; current=None crashed snapshot jumps
+    with AttributeError on those versions.
+    """
+    s = "unfreeze_sets_log_current"
+
+    fake_snap = {"roots": {"store._tl_history": []}, "context": _TLFakeCtx()}
+
+    with _TLMockedUnfreeze(r, s) as m:
+        if not m.call(_tl_unfreeze_from_snapshot, fake_snap):
+            return
+        try:
+            if not m.captured:
+                r.check(s, "unfreeze called", False)
+                return
+            log_inst, _roots, _label = m.captured[0]
+            r.check(s, "log.current is not None", log_inst.current is not None)
+            r.check(s, "log.current is log.log[0]",
+                    bool(log_inst.log) and log_inst.current is log_inst.log[0])
+        except Exception as e:
+            r.check(s, "no exception", False, str(e))
+
+
 def _tl_test_snapshot_ctx_isolation(r: _TLTestResults) -> None:
     """
     Snapshot ctx must be isolated from Ren'Py's post-unfreeze mutations.
@@ -1912,6 +2100,15 @@ def _tl_reachable_ids(root, exclude_types, max_objects=200000):
     return seen
 
 
+def tl_deeply_immutable(value, leaf_types):
+    # type: (Any, Tuple[type, ...]) -> bool
+    """True if value is a leaf_types instance, or a tuple/frozenset whose
+    items are all deeply immutable."""
+    if isinstance(value, (tuple, frozenset)):
+        return all(tl_deeply_immutable(v, leaf_types) for v in value)
+    return isinstance(value, leaf_types)
+
+
 def _tl_test_snapshot_no_live_aliasing(r: _TLTestResults) -> None:
     """
     Structural regression guard for the class of bug fixed by pickling ctx
@@ -1974,6 +2171,10 @@ def _tl_test_snapshot_no_live_aliasing(r: _TLTestResults) -> None:
 
     renpy.game.log.complete(True)
     live_roots = renpy.game.log.get_roots()
+    ## Deeply immutable values (e.g. an all-int tuple) can't be mutated by
+    ## later gameplay, and deepcopy legitimately returns them as-is.
+    live_roots = {k: v for k, v in live_roots.items()
+                  if not tl_deeply_immutable(v, exclude_types)}
     live_ids = set(id(v) for v in live_roots.values())
     live_id_to_name = {id(v): k for k, v in live_roots.items()}
     live_id_to_name[id(renpy.game.context())] = "<context>"
@@ -2360,6 +2561,7 @@ def _tl_run_tests():
     _tl_test_persistent(r)
     _tl_test_store_defaults(r)
     _tl_test_hooks_wired(r)
+    tl_test_patches_survive_reload(r)
     _tl_test_save_slot(r)
     _tl_test_thumbnail(r)
     _tl_test_thumb_cache(r)
@@ -2387,6 +2589,7 @@ def _tl_run_tests():
     _tl_test_snapshot_no_live_aliasing(r)
     _tl_test_cache_transfer(r)
     _tl_test_unfreeze_builds_rollback_log(r)
+    _tl_test_unfreeze_sets_log_current(r)
     _tl_test_snapshot_ctx_isolation(r)
     _tl_test_snapshot_roots_isolation(r)
     _tl_test_snapshot_capture_isolation(r)
@@ -2404,6 +2607,7 @@ def _tl_run_tests():
     _tl_test_jump_chapter_staging(r)
     _tl_test_ghost_gate_guards(r)
     _tl_test_ghost_on_if_execute(r)
+    tl_test_engine_hooks_probe(r)  # last: runs a real label in a new context
     # Write results to debug.txt (renpy-chronology-mod/debug.txt via _tl_log)
     _tl_log("=" * 60)
     _tl_log("CHRONOLOGY TEST RUN")
