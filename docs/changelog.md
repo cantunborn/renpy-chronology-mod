@@ -1,14 +1,11 @@
 # Changelog
 
 Most recent first. Each `## vX.Y.Z` section lists the changes in that release and becomes
-its GitHub release notes. `## Unreleased` collects changes since the last release; rename it
-to the new version before tagging. Chapter-list updates for games are not listed. Older
-sections are listed by commit. `## Experiments` holds design and tooling work outside the
-shipped mod.
+its GitHub release notes. New changes go under the next version's heading, added before
+tagging. Chapter-list updates for games are not listed. Older sections are listed by
+commit. `## Experiments` holds design and tooling work outside the shipped mod.
 
 ---
-
-## Unreleased
 
 ## v2.7.0
 
