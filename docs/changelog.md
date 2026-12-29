@@ -1,11 +1,20 @@
 # Changelog
 
-All changes are listed by commit, most recent first. The Unreleased section covers work
-that is present in the codebase but not yet committed.
+Most recent first. Each `## vX.Y.Z` section lists the changes in that release and becomes
+its GitHub release notes. `## Unreleased` collects changes since the last release; rename it
+to the new version before tagging. Chapter-list updates for games are not listed. Older
+sections are listed by commit. `## Experiments` holds design and tooling work outside the
+shipped mod.
 
 ---
 
 ## Unreleased
+
+## v2.7.0
+
+### Chore: versioned releases
+
+Each `vX.Y.Z` tag now gets its own GitHub release, with the base zip and one zip per game. The notes come from that version's changelog section. The `stable` / `stable-<game>` releases hold the newest build under a fixed zip name, and their tags follow the latest version. Pushing a chapter-file change to `main` rebuilds only that game's zip: code from the latest tag, chapters from `main`. Every zip has a `VERSION.txt` listing the version, game, code and chapter commits. The workflow can still be run by hand.
 
 ### Fix: saves could not be loaded without the mod (#1a)
 
@@ -31,6 +40,8 @@ On Ren'Py 8.1.3, 56 of 57 snapshots were flagged as leaks. The shared object was
 
 - **`backend/tl_saveload_ren.py`** — `_tl_save_no_screenshot` now checks `renpy.save.__code__` for `include_screenshot` instead of the version. Builds without it use the screenshot override. 7.7/7.8 now use the parameter directly.
 - **`tests/test_saveload.py`** — added `TestSaveNoScreenshot`: one case with the parameter, one without.
+
+## v2.6.7
 
 ### Fix: `ScriptError: could not find label ''` crash on chapter divider click after rpyc replacement
 
@@ -2059,7 +2070,8 @@ label fires. Slot name `_ch_chap_{label}`.
 
 **Quality fixes:** thumbnail cache write wrapped in `try/except`; `im.Data` replaced with
 `renpy.display.im.Data` alias (deprecation warning); dead code removed (`_tl_mod_abs`
-## Unreleased
+
+## Experiments
 
 ### Hint engine design
 

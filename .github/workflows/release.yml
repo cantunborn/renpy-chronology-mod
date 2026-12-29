@@ -1,17 +1,44 @@
 name: Release
 
+# Three ways in:
+#   - push of a vX.Y.Z tag      -> full release of that version (base + every game)
+#   - push to main that changes game-chapters/**
+#                               -> refresh only the changed games' zips under the
+#                                  latest version (code stays at that tag)
+#   - manual run (Actions tab)  -> either of the above, by hand
+#
+# Each version has one GitHub release (vX.Y.Z, versioned zip names). The
+# stable / stable-<game> releases always carry the newest build under a fixed
+# zip name, and their tags point at the latest version's commit.
+# Zip code always comes from the version tag; chapter files and release notes
+# always come from main.
+
 on:
+  push:
+    tags: ["v*"]
+    branches: [main]
+    paths: ["game-chapters/**"]  # tag pushes ignore path filters
   workflow_dispatch:
     inputs:
+      mode:
+        description: "release = build every zip for a version; refresh = rebuild games' zips with main's chapter files"
+        type: choice
+        options: [release, refresh]
+        default: refresh
       version:
-        description: "Version string for the zip filename (e.g. v1.2)"
-        required: true
-      game:
-        description: "Game name (e.g. imperial-chronicles) — leave blank for base mod release"
+        description: "Version tag (e.g. v2.7.0). Blank = latest v* tag"
         required: false
+      game:
+        description: "refresh only: game name (e.g. imperial-chronicles), base, or all"
+        required: false
+        default: all
 
 permissions:
   contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   release:
@@ -20,24 +47,73 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6.0.2
+        with:
+          fetch-depth: 0
 
-      - name: Build and release
+      - name: Build and publish
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+          IN_MODE: ${{ github.event.inputs.mode }}
+          IN_VERSION: ${{ github.event.inputs.version }}
+          IN_GAME: ${{ github.event.inputs.game }}
         run: |
-          VERSION="${{ github.event.inputs.version }}"
-          GAME_INPUT="${{ github.event.inputs.game }}"
+          set -euo pipefail
+          git fetch --force --tags origin
+          git fetch origin main
+          MAIN=origin/main
 
-          # Determine list of targets: "all" expands to base + every non-sample game
-          if [ "$GAME_INPUT" = "all" ]; then
-            TARGETS="$(ls game-chapters/*.json | xargs -I{} basename {} .json | grep -v sample)"
-            TARGETS="$TARGETS sample"
+          LATEST="$(git tag -l 'v*' --sort=-v:refname | head -n1)"
+          [ -n "$LATEST" ] || { echo "ERROR: no v* tag exists"; exit 1; }
+
+          ALL_GAMES="$(git ls-tree --name-only "$MAIN" game-chapters/ | sed -n 's#^game-chapters/\(.*\)\.json$#\1#p' | grep -vx sample || true)"
+
+          # ---- Decide mode, version and targets ("base" = no-game build, sample.json)
+          if [ "$EVENT" = "push" ] && [ "$REF_TYPE" = "tag" ]; then
+            MODE=release; VERSION="$REF_NAME"
+          elif [ "$EVENT" = "push" ]; then
+            MODE=refresh; VERSION="$LATEST"
+            if [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ]; then
+              CHANGED="$(git ls-tree --name-only "$AFTER" game-chapters/)"
+            else
+              CHANGED="$(git diff --name-only "$BEFORE" "$AFTER" -- game-chapters/)"
+            fi
+            TARGETS=""
+            for f in $CHANGED; do
+              g="$(basename "$f" .json)"
+              [ -f "$f" ] || continue          # deleted chapter file: nothing to build
+              [ "$g" = "sample" ] && g=base
+              TARGETS="$TARGETS $g"
+            done
           else
-            TARGETS="${GAME_INPUT:-sample}"
+            MODE="${IN_MODE:-refresh}"; VERSION="${IN_VERSION:-$LATEST}"
+            if [ "$MODE" = "refresh" ]; then
+              case "${IN_GAME:-all}" in
+                all) TARGETS="base $ALL_GAMES" ;;
+                *)   TARGETS="$IN_GAME" ;;
+              esac
+            fi
+          fi
+          [ "$MODE" = "release" ] && TARGETS="base $ALL_GAMES"
+          TARGETS="$(echo $TARGETS)"
+
+          git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null || { echo "ERROR: tag $VERSION not found"; exit 1; }
+          CODE_SHA="$(git rev-parse "$VERSION^{commit}")"
+          echo "Mode: $MODE  Version: $VERSION ($CODE_SHA)  Targets: ${TARGETS:-none}"
+          [ -n "$TARGETS" ] || { echo "Nothing to build."; exit 0; }
+
+          if [ "$MODE" = "refresh" ] && ! gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
+            echo "ERROR: release $VERSION does not exist yet. Run a release first."; exit 1
           fi
 
+          # ---- Helpers
           convert_readme() {
-            python3 - README.md "$1" <<'PYEOF'
+            python3 - "$1" "$2" <<'PYEOF'
           import sys, re
           src, dst = sys.argv[1], sys.argv[2]
           text = open(src, encoding="utf-8").read()
@@ -74,46 +150,129 @@ jobs:
           PYEOF
           }
 
-          for GAME in $TARGETS; do
-            echo "→ Building target: $GAME"
-            MOD_DIR="staging/game/renpy-chronology-mod"
+          rm -rf src && mkdir src
+          git archive "$CODE_SHA" | tar -x -C src
+          CODE_DATE="$(git log -1 --format=%cs "$CODE_SHA")"
+
+          # zip_names TARGET -> sets ZIP_VER (versioned name) and ZIP_FIXED (stable name)
+          zip_names() {
+            local suffix=""
+            [ "$1" = "base" ] || suffix="-$1"
+            ZIP_VER="chronology-mod-${VERSION}${suffix}.zip"
+            ZIP_FIXED="chronology-mod${suffix}.zip"
+          }
+
+          # build TARGET -> writes both zips (same content) and sets their names
+          build() {
+            local target="$1" json mod chap_sha chap_date
+            if [ "$target" = "base" ]; then json=sample; else json="$target"; fi
+            git cat-file -e "$MAIN:game-chapters/$json.json" 2>/dev/null \
+              || { echo "ERROR: game-chapters/$json.json not on main"; exit 1; }
+
             rm -rf staging
-            mkdir -p "$MOD_DIR"
+            mod="staging/game/renpy-chronology-mod"
+            mkdir -p "$mod"
+            cp src/timeline_init_ren.py src/timeline_hooks_ren.py src/timeline_screen.rpy \
+               src/timeline_save_hooks_ren.py src/timeline_tests_ren.py "$mod/"
+            cp -r src/fonts src/backend src/ui "$mod/"
+            git show "$MAIN:game-chapters/$json.json" > "$mod/chapters.json"
+            convert_readme src/README.md "$mod/README.txt"
 
-            cp timeline_init_ren.py \
-               timeline_hooks_ren.py \
-               timeline_screen.rpy \
-               timeline_save_hooks_ren.py \
-               timeline_tests_ren.py \
-               "$MOD_DIR/"
-            cp -r fonts "$MOD_DIR/fonts"
-            cp -r backend "$MOD_DIR/backend"
-            cp -r ui "$MOD_DIR/ui"
+            chap_sha="$(git log -1 --format=%h "$MAIN" -- "game-chapters/$json.json")"
+            chap_date="$(git log -1 --format=%cs "$MAIN" -- "game-chapters/$json.json")"
+            {
+              echo "Chronology Mod $VERSION"
+              if [ "$target" = "base" ]; then echo "Game: none (base mod)"; else echo "Game: $target"; fi
+              echo "Code: ${CODE_SHA:0:7} ($CODE_DATE)"
+              echo "Chapters: $chap_sha ($chap_date)"
+              echo "Built: $(date -u +%Y-%m-%d)"
+              echo "Release notes: https://github.com/$REPO/releases/tag/$VERSION"
+            } > "$mod/VERSION.txt"
 
-            if [ ! -f "game-chapters/${GAME}.json" ]; then
-              echo "ERROR: game-chapters/${GAME}.json not found"; exit 1
+            zip_names "$target"
+            rm -f "$ZIP_VER" "$ZIP_FIXED"
+            (cd staging && zip -qr "../$ZIP_VER" game/ -x "*.DS_Store")
+            cp "$ZIP_VER" "$ZIP_FIXED"
+            echo "Built $ZIP_VER"
+          }
+
+          stable_tag()   { [ "$1" = "base" ] && echo stable || echo "stable-$1"; }
+          stable_title() {
+            [ "$1" = "base" ] && { echo "Chronology Mod - Stable Release"; return; }
+            echo "Chronology Mod - $(echo "$1" | sed 's/-/ /g; s/\b\(.\)/\u\1/g')"
+          }
+
+          # update_stable TARGET MOVE_TAG: put ZIP_FIXED on the stable release, drop older assets
+          update_stable() {
+            local target="$1" move="$2" tag notes
+            tag="$(stable_tag "$target")"
+            notes="Latest build of [$VERSION](https://github.com/$REPO/releases/tag/$VERSION). See \`VERSION.txt\` in the mod folder for exactly what you downloaded."
+            if [ "$move" = yes ] || ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              git push --force origin "$CODE_SHA:refs/tags/$tag"
             fi
-            cp "game-chapters/${GAME}.json" "$MOD_DIR/chapters.json"
-
-            convert_readme "$MOD_DIR/README.txt"
-
-            if [ "$GAME" = "sample" ]; then
-              ZIP_NAME="chronology-mod-${VERSION}.zip"
-              TAG="stable"
-              TITLE="Chronology Mod - Stable Release"
+            if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+              gh release upload "$tag" "$ZIP_FIXED" --repo "$REPO" --clobber
+              for a in $(gh release view "$tag" --repo "$REPO" --json assets -q '.assets[].name'); do
+                [ "$a" = "$ZIP_FIXED" ] || gh release delete-asset "$tag" "$a" --repo "$REPO" --yes
+              done
+              gh release edit "$tag" --repo "$REPO" --title "$(stable_title "$target")" --notes "$notes" --latest=false
             else
-              ZIP_NAME="chronology-mod-${VERSION}-${GAME}.zip"
-              TAG="stable-${GAME}"
-              TITLE="Chronology Mod - $(echo "$GAME" | sed 's/-/ /g' | sed 's/\b\(.\)/\u\1/g')"
+              gh release create "$tag" "$ZIP_FIXED" --repo "$REPO" --verify-tag \
+                --title "$(stable_title "$target")" --notes "$notes" --latest=false
             fi
+          }
 
-            (cd staging && zip -r "../${ZIP_NAME}" game/ -x "*.DS_Store")
-            echo "→ Created ${ZIP_NAME}"
+          # ---- Release mode: notes from main's changelog section "## $VERSION"
+          if [ "$MODE" = "release" ]; then
+            git show "$MAIN:docs/changelog.md" > changelog.md
+            python3 - "$VERSION" "$REPO" <<'PYEOF'
+          import sys
+          version, repo = sys.argv[1], sys.argv[2]
+          lines = open("changelog.md", encoding="utf-8").read().splitlines()
+          head = "## " + version
+          if head not in lines:
+              sys.exit("ERROR: no '%s' section in docs/changelog.md on main" % head)
+          body = []
+          for line in lines[lines.index(head) + 1:]:
+              if line.startswith("## "):
+                  break
+              body.append(line)
+          notes = "\n".join(body).strip()
+          if not notes:
+              sys.exit("ERROR: '%s' section in docs/changelog.md is empty" % head)
+          limit = 120000  # GitHub caps release notes at 125000 characters
+          if len(notes) > limit:
+              cut = notes.rfind("\n### ", 0, limit)
+              notes = notes[:cut if cut > 0 else limit].rstrip()
+              notes += "\n\n_Truncated. Full notes: https://github.com/%s/blob/main/docs/changelog.md_" % repo
+          open("notes.md", "w", encoding="utf-8").write(notes + "\n")
+          PYEOF
 
-            gh release delete "$TAG" --repo "${{ github.repository }}" --yes 2>/dev/null || true
-            gh release create "$TAG" "$ZIP_NAME" \
-              --repo "${{ github.repository }}" \
-              --title "$TITLE" \
-              --generate-notes
-            echo "→ Released ${TAG}"
+            ZIPS=""
+            for t in $TARGETS; do build "$t"; ZIPS="$ZIPS $ZIP_VER"; done
+            if [ "$VERSION" = "$LATEST" ]; then LATEST_FLAG=--latest; else LATEST_FLAG=--latest=false; fi
+            if gh release view "$VERSION" --repo "$REPO" >/dev/null 2>&1; then
+              gh release upload "$VERSION" $ZIPS --repo "$REPO" --clobber
+              gh release edit "$VERSION" --repo "$REPO" --notes-file notes.md "$LATEST_FLAG"
+            else
+              gh release create "$VERSION" $ZIPS --repo "$REPO" --verify-tag \
+                --title "Chronology Mod $VERSION" --notes-file notes.md "$LATEST_FLAG"
+            fi
+            echo "Released $VERSION"
+
+            # Stable releases follow the newest version only
+            if [ "$VERSION" = "$LATEST" ]; then
+              for t in $TARGETS; do zip_names "$t"; update_stable "$t" yes; done
+            else
+              echo "$VERSION is not the latest version; stable releases left alone."
+            fi
+            exit 0
+          fi
+
+          # ---- Refresh mode: replace changed games' zips, notes and tags untouched
+          for t in $TARGETS; do
+            build "$t"
+            gh release upload "$VERSION" "$ZIP_VER" --repo "$REPO" --clobber
+            if [ "$VERSION" = "$LATEST" ]; then update_stable "$t" no; fi
+            echo "Refreshed $t under $VERSION"
           done
