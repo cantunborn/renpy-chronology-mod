@@ -7,6 +7,10 @@ that is present in the codebase but not yet committed.
 
 ## Unreleased
 
+### Fix: `_tl_history`, `_tl_context` and `_tl_chapter_markers` copied the whole list on every append (#1c)
+
+Each menu rebound these lists to a copy (`x = x + [item]`). That is O(n) work per menu, and the rollback log kept every old full list. They now use in-place `.append`. Ren'Py still rolls these back, since they are `RevertableList`s, and stores only the changed part of lists of 25+ items (`config.list_compression_length`). Checked in the 7.4.8, 7.8.7, 8.0.3 and 8.5.0 SDKs. New in-game suite `lists_append_in_place`.
+
 ### Test: `snapshot_no_live_aliasing` no longer flags deeply immutable live values
 
 On Ren'Py 8.1.3, 56 of 57 snapshots were flagged as leaks. The shared object was `store._tl_route_hover_pos`, an all-int tuple `(370, 142)`. `deepcopy` returns such tuples as-is, and later gameplay can't mutate them. New helper `tl_deeply_immutable` (`timeline_tests_ren.py`) drops tuple/frozenset live roots whose items are all excluded leaf types. A tuple holding a list is still checked.

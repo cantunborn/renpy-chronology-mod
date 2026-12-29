@@ -876,6 +876,7 @@ Tests RenPy-dependent behavior that cannot be run outside the engine.
 | `thumbnail` | 5 | Returns bytes or None, valid PNG header, non-empty bytes, exceptions handled |
 | `thumb_cache` | 6 | Write/read-back, eviction keeps at max, newest entries preserved, oldest dropped |
 | `record_pipeline` | 13 | `_tl_record_before` → `_tl_record_after` full flow: node dict, options, index, context, `chosen_index`, `ghost_nodes` reset |
+| `lists_append_in_place` | 6 | `_tl_record_before`, `_tl_record_after` and `_tl_chapter_label_cb` append to `_tl_history`, `_tl_context`, `_tl_chapter_markers` in place (same list object). Chapter checks skip without a chapter callback |
 | `locked_options` | 5 | Locked options excluded from a menu node's options; available options and count reflect only unlocked entries |
 | `option_filtering` | 9 | Menu option condition evaluation: bool/string conditions, unconditional entries, all-locked returns None, `block=None` prompt-vs-option distinction |
 | `node_has_new` | 5 | New content detection via `ChoiceReturn` (live and crash-safe fallback) |

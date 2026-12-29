@@ -14,7 +14,7 @@ The mod is split across three layers:
 
 The timeline runtime starts with menu interception.
 
-`timeline_hooks_ren.py` wraps `renpy.exports.menu` and `renpy.store.menu`. Before a menu is shown, `_tl_record_before()` evaluates each item's condition (`entry[1]`) to filter available options (prompt detected by `block is None`), then creates a history node with menu metadata, AST key, and thumbnail context, and captures a menu snapshot via `_tl_capture_snapshot`. After the player chooses an option, `_tl_record_after()` stores the chosen index and extends `_tl_context`.
+`timeline_hooks_ren.py` wraps `renpy.exports.menu` and `renpy.store.menu`. Before a menu is shown, `_tl_record_before()` evaluates each item's condition (`entry[1]`) to filter available options (prompt detected by `block is None`), then creates a history node with menu metadata, AST key, and thumbnail context, appends it to `_tl_history` in place, and captures a menu snapshot via `_tl_capture_snapshot`. After the player chooses an option, `_tl_record_after()` stores the chosen index and appends to `_tl_context` in place.
 
 Chapter-end persistence hangs off the same runtime layer. `_tl_chapter_label_cb()` records chapter-end markers and captures a chapter snapshot via `_tl_capture_snapshot` / `_tl_cache_chapter_snapshot`. No `_ch_chap_*` saves are written for new sessions; existing chapter-end saves on disk remain loadable as fallback. Both callbacks are registered in `timeline_hooks_ren.py`.
 

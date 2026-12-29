@@ -564,6 +564,76 @@ def _tl_test_record_pipeline(r: _TLTestResults) -> None:
         r.check(s, "no exception", False, str(e))
 
 
+def tl_test_lists_append_in_place(r):
+    # type: (_TLTestResults) -> None
+    """
+    _tl_history, _tl_context and _tl_chapter_markers must grow by in-place
+    append, not by rebinding to a copy (issue #1c). A copy per menu is
+    O(n) work, and the rollback log keeps every old full list. In-place
+    append on a RevertableList is still rolled back by Ren'Py, which stores
+    only the changed part of long lists.
+    """
+    s = "lists_append_in_place"
+    tracked = renpy.python.RevertableList
+
+    fake_items = [
+        ("Pick:", True, None),
+        ("A", True, _TLFakeChoice(value="a")),
+        ("B", True, _TLFakeChoice(value="b")),
+    ]
+    history = tracked()
+    context = tracked()
+    try:
+        with _TLStateGuard(
+            store_vals={
+                "_tl_history"    : history,
+                "_tl_node_count" : 0,
+                "_tl_context"    : context,
+                "_tl_ghost_nodes": [],
+            },
+            pers_vals={"_tl_replaying": False},
+        ):
+            node = _tl_record_before(fake_items)
+            r.check(s, "record_before appended a node",
+                    node is not None and len(store._tl_history) == 1)
+            r.check(s, "record_before keeps the same _tl_history list",
+                    store._tl_history is history)
+            _tl_record_after(node, "A")
+            r.check(s, "record_after appended a context entry",
+                    len(store._tl_context) == 1)
+            r.check(s, "record_after keeps the same _tl_context list",
+                    store._tl_context is context)
+    except Exception as e:
+        r.check(s, "record: no exception", False, repr(e))
+
+    ## The chapter callback only exists when chapters.json is present and
+    ## config.label_callbacks exists (Ren'Py 7.6/8.1+).
+    cb = getattr(store, "_tl_chapter_label_cb", None)
+    label_map = getattr(store, "_tl_label_to_chapter", None)
+    if cb is None or not label_map:
+        _tl_log("TL lists_append_in_place: no chapter callback, chapter check skipped")
+        return
+    label_name = next(iter(label_map))
+    markers = tracked()
+    try:
+        with _TLStateGuard(
+            store_vals={
+                "_tl_history"         : tracked(),
+                "_tl_node_count"      : 987654,
+                "_tl_chapter_markers" : markers,
+            },
+            ## Replaying skips the chapter snapshot capture.
+            pers_vals={"_tl_replaying": True},
+        ):
+            cb(label_name, False)
+            r.check(s, "chapter callback appended a marker",
+                    len(store._tl_chapter_markers) == 1)
+            r.check(s, "chapter callback keeps the same _tl_chapter_markers list",
+                    store._tl_chapter_markers is markers)
+    except Exception as e:
+        r.check(s, "chapter: no exception", False, repr(e))
+
+
 def _tl_test_locked_options(r: _TLTestResults) -> None:
     """Locked items (entry[2] is False) must be excluded from node["options"]."""
     s = "locked_options"
@@ -792,9 +862,9 @@ def _tl_test_chapter_marker_dedup(r: _TLTestResults) -> None:
         )
         r.check(s, "first: not yet seen", not _tl_seen)
 
-        _st._tl_chapter_markers = _st._tl_chapter_markers + [
+        _st._tl_chapter_markers.append(
             {"chapter_name": chapter, "end_label": end_label, "after_index": after_idx}
-        ]
+        )
         r.check(s, "marker added", len(_st._tl_chapter_markers) == 1)
 
         ## Second add at same position: dedup should block it
@@ -2566,6 +2636,7 @@ def _tl_run_tests():
     _tl_test_thumbnail(r)
     _tl_test_thumb_cache(r)
     _tl_test_record_pipeline(r)
+    tl_test_lists_append_in_place(r)
     _tl_test_locked_options(r)
     _tl_test_option_filtering(r)
     _tl_test_node_has_new(r)

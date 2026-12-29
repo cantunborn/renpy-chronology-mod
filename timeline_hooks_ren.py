@@ -99,7 +99,7 @@ def _tl_capture_thumb(node, ast_key):  # type: (dict, Optional[tuple]) -> None
 def _tl_record_before(items):  # type: (list) -> Optional[dict]
     if not hasattr(store, "_tl_history"):
         return None  ## store defaults not yet applied (pre-game-start menu)
-    global _tl_node_count, _tl_history, _tl_context
+    global _tl_node_count
 
     ## Flush immediate var changes (non-init) and init-in-arm changes (from menu snap).
     ## When notifs disabled: discard pending dict so enabling mid-session starts clean.
@@ -189,7 +189,7 @@ def _tl_record_before(items):  # type: (list) -> Optional[dict]
     node["img_name"] = _tl_resolve_img_name(ast_key, location)
     _tl_capture_thumb(node, ast_key)
 
-    _tl_history = _tl_history + [node]
+    _tl_history.append(node)
     if snap is not None:
         _tl_cache_menu_snapshot(node["index"], snap)
     _tl_node_count += 1
@@ -204,7 +204,6 @@ def _tl_record_before(items):  # type: (list) -> Optional[dict]
 
 
 def _tl_record_after(node, chosen_label=None, chosen_index=None):  # type: (Optional[dict], Optional[str], Optional[int]) -> None
-    global _tl_context
 
     if node is None:
         return
@@ -223,7 +222,7 @@ def _tl_record_after(node, chosen_label=None, chosen_index=None):  # type: (Opti
         return
 
     node["chosen_index"] = chosen_index
-    _tl_context = _tl_context + [(node["prompt"], chosen_index)]
+    _tl_context.append((node["prompt"], chosen_index))
     _tl_log("TL choice: node={} idx={} label={} source={}".format(
         node.get("index"), chosen_index,
         repr(node["options"][chosen_index]) if chosen_index < len(node["options"]) else None,
@@ -486,10 +485,10 @@ if _tl_chapters and hasattr(config, "label_callbacks"):
                 _tl_cache_chapter_snapshot(label_name, chap_snap)
             except Exception as snap_e:
                 _tl_log("TL chapter snapshot ERROR '{}': {}".format(chapter, snap_e))
-        store._tl_chapter_markers = store._tl_chapter_markers + [
+        store._tl_chapter_markers.append(
             {"chapter_name": chapter, "end_label": label_name,
                 "after_index": after_idx}
-        ]
+        )
         ## Mark the last history node — ties divider position to a specific node
         if store._tl_history:
             store._tl_history[-1]["chapter_end"] = chapter
