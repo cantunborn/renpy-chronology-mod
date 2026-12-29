@@ -30,6 +30,9 @@ Chapter-end persistence hangs off the same runtime layer. `_tl_chapter_label_cb(
 
 `timeline_save_hooks_ren.py` validates and repairs loaded state, cleans transient UI state, and keeps older saves compatible.
 
+Saves that would not load without the mod (#1a), also in `timeline_save_hooks_ren.py`:
+- `tl_start_save_report` (periodic callback, once per session) → a daemon thread runs `tl_find_unportable_saves`. It reads the `log` of every save in every active folder (sync included) under `disk_lock` and checks pickle global names by regex (`tl_pickle_names`), with no unpickling and no writes. It logs the affected files to `debug.txt` with a "load and save again" hint. Thread code uses `TL_CORE_LIST`/`TL_CORE_SET`, never revertable containers.
+
 `timeline_screen.rpy` is a thin coordinator. It sets up the main timeline screen and delegates card, ghost-card, and modal rendering to `ui/` (see UI Modules below).
 
 ## Backend Modules
@@ -46,7 +49,9 @@ Reference-sharing design: the cache owns exactly one frozen (deep-copied-once) r
 - `_tl_cache_chapter_snapshot(label_name, snap)` — write snap to `cache.chapter[label_name]`
 - `_tl_get_menu_snapshot(node_index)` — lookup
 - `_tl_get_chapter_snapshot(label_name)` — lookup
-- `_tl_init_snapshot_cache()` — ensure cache exists on current log (called by `_tl_on_load`); uses `isinstance(cache, TLSnapshotCache)` guard so a stale `dict` from rpyc-replacement deserialization is replaced rather than passed through
+- `TLSnapshotCache.__reduce__` — pickles as a plain dict of its fields (`TL_CORE_DICT`: `__builtin__.dict` on Py2, since `builtins.dict` there is future's `newdict`), so saves never reference the class (#1a)
+- `tl_cache_from_state(state)` / `tl_live_cache_or_none(log)` — turn that plain dict back into a `TLSnapshotCache` (menu/chapter/`_last_roots` kept); `_tl_get_snapshot_cache()` converts on first access
+- `_tl_init_snapshot_cache()` — ensure cache exists on current log (called by `_tl_on_load`); a plain dict found there is converted via `tl_cache_from_state`, not discarded
 - `_tl_transfer_snapshot_cache(new_log)` — `TLSnapshotCache.transfer_to`: sets `new_log._tl_snapshot_cache = self` (called during unfreeze)
 - `_tl_build_and_unfreeze(roots, ctx, log_prefix, rollback_limit)` — shared tail of both unfreeze paths: force `ctx.interacting = False`; build synthetic single-entry `RollbackLog` with `rollback_limit` set to the value passed in (captured at snapshot time — `unfreeze()`'s internal `rollback()` decrements it by 1 consuming the entry, the same cost a real load pays, so this reproduces "made a save right here, then loaded it" rather than resetting rollback depth); set `new_log.current` to the entry (8.1's `rollback()` → `suspend_checkpointing()` writes `current.not_greedy`); copy cache to new log; call `unfreeze()` — atomically replaces live game state
 - `_tl_unfreeze_legacy(snap)` — pre-blob `{"roots", "context"}` snaps: deep-copies both (Ren'Py's real `unfreeze()` aliases roots into `store_dicts`, uncopied); deepcopy failures propagate rather than falling back to a live/aliased reference; no historical `rollback_limit` was ever captured, falls back to `renpy.config.hard_rollback_limit`

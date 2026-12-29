@@ -33,6 +33,15 @@ init -2 python:
 import builtins as _tl_builtins
 _TL_PLAIN_DICT = _tl_builtins.dict
 
+## The interpreter's own dict, for pickling. On Ren'Py 7 (Python 2)
+## builtins.dict is future's newdict; __builtin__.dict keeps saves free of
+## any module beyond the standard library.
+try:
+    import __builtin__ as tl_core_builtins  # pyright: ignore[reportMissingImports]
+except ImportError:
+    import builtins as tl_core_builtins
+TL_CORE_DICT = tl_core_builtins.dict
+
 def _tl_values_equal(a, b):  # type: (Any, Any) -> bool
     """
     Generic "is this the same content" check for any value, used to decide
@@ -62,6 +71,15 @@ class TLSnapshotCache(object):
         self.menu        = _TL_PLAIN_DICT()
         self.chapter     = _TL_PLAIN_DICT()
         self._last_roots = None
+
+    def __reduce__(self):
+        """
+        Pickle as a plain dict of the fields so a save never references this
+        class: without the mod it loads as an inert dict instead of failing
+        with AttributeError (issue #1a). tl_cache_from_state turns that dict
+        back into a cache when the mod is present.
+        """
+        return (TL_CORE_DICT, (TL_CORE_DICT(vars(self)),))
 
     def _freeze_roots(self, live_roots):
         """
@@ -180,17 +198,46 @@ class TLSnapshotCache(object):
 def _tl_make_cache():  # type: () -> TLSnapshotCache
     return TLSnapshotCache()
 
+def tl_cache_from_state(state):
+    # type: (Any) -> TLSnapshotCache
+    """
+    Cache rebuilt from its pickled field dict (see TLSnapshotCache.__reduce__).
+    Also accepts the plain dict a save loaded without the mod class gives
+    back, so its snapshots stay usable. Anything else gives a fresh cache.
+    """
+    cache = _tl_make_cache()
+    if isinstance(state, _tl_builtins.dict):
+        menu    = state.get("menu")
+        chapter = state.get("chapter")
+        if isinstance(menu, _tl_builtins.dict):
+            cache.menu = _TL_PLAIN_DICT(menu)
+        if isinstance(chapter, _tl_builtins.dict):
+            cache.chapter = _TL_PLAIN_DICT(chapter)
+        last_roots = state.get("_last_roots")
+        if isinstance(last_roots, _tl_builtins.dict):
+            cache._last_roots = last_roots
+    return cache
+
+def tl_live_cache_or_none(log):
+    # type: (Any) -> Optional[TLSnapshotCache]
+    """The log's cache as a TLSnapshotCache, converting a pickled field
+    dict in place. None when the log carries no cache yet."""
+    cache = getattr(log, "_tl_snapshot_cache", None)
+    if cache is None or isinstance(cache, TLSnapshotCache):
+        return cache
+    cache = tl_cache_from_state(cache)
+    log._tl_snapshot_cache = cache
+    return cache
+
 def _tl_get_snapshot_cache():  # type: () -> TLSnapshotCache
-    cache = getattr(renpy.game.log, "_tl_snapshot_cache", None)
-    if not isinstance(cache, TLSnapshotCache):
-        renpy.game.log._tl_snapshot_cache = _tl_make_cache()
-    return renpy.game.log._tl_snapshot_cache
+    cache = tl_live_cache_or_none(renpy.game.log)
+    if cache is None:
+        cache = renpy.game.log._tl_snapshot_cache = _tl_make_cache()
+    return cache
 
 def _tl_init_snapshot_cache():  # type: () -> None
     """Ensure cache exists on the loaded log. Called by _tl_on_load."""
-    cache = getattr(renpy.game.log, "_tl_snapshot_cache", None)
-    if not isinstance(cache, TLSnapshotCache):
-        renpy.game.log._tl_snapshot_cache = _tl_make_cache()
+    _tl_get_snapshot_cache()
 
 def _tl_capture_snapshot():  # type: () -> dict
     return _tl_get_snapshot_cache().capture()

@@ -52,6 +52,9 @@ if TYPE_CHECKING:
         _tl_unfreeze_legacy,
         _tl_unfreeze_from_snapshot,
     )  # type-check-only; injected into store namespace at runtime
+    from tl_snapshot_cache_ren import TLSnapshotCache  # type-check-only; injected into store namespace at runtime
+    from timeline_save_hooks_ren import tl_mod_global_names, tl_find_unportable_saves
+    from tl_snapshot_cache_ren import tl_cache_from_state  # type-check-only; injected into store namespace at runtime  # type-check-only; injected into store namespace at runtime
     from timeline_save_hooks_ren import _tl_validate_on_load, _tl_heal_restarting_screens  # type-check-only; injected into store namespace at runtime
     from timeline_init_ren import _tl_log, _tl_chapters, TL_THUMB_CACHE_MAX  # type-check-only; injected into store namespace at runtime
     from timeline_hooks_ren import _tl_record_before, _tl_record_after, _tl_on_game_start, _tl_on_load, _tl_interact_callback  # type-check-only; injected into store namespace at runtime
@@ -1242,8 +1245,8 @@ def _tl_test_snapshot_cache_save_round_trip(r: _TLTestResults) -> None:
     file back with plain zipfile/pickle (never renpy.load() — that would
     replace the live store and jump execution, which a test running mid-
     game must not do). Verifies what Ren'Py's own pickler actually did to
-    the snapshot cache: exactly one TLSnapshotCache survives the round
-    trip, its menu/chapter counts match the live cache, every snapshot
+    the snapshot cache: it comes back as a plain dict (no mod class),
+    its menu/chapter counts match the live cache, every snapshot
     keeps the roots/ctx/rollback_limit shape, and — the check that matters
     most — no object shared by reference across multiple cached snapshots
     comes back with different content at different appearances (which
@@ -1294,16 +1297,23 @@ def _tl_test_snapshot_cache_save_round_trip(r: _TLTestResults) -> None:
         if cache is None:
             return
 
-        r.check(s, "unpickled cache is a single TLSnapshotCache",
-                type(cache).__name__ == "TLSnapshotCache")
+        ## TLSnapshotCache.__reduce__ saves the cache as a plain dict so
+        ## saves load without the mod (issue #1a).
+        r.check(s, "unpickled cache is a plain dict, not a mod class",
+                isinstance(cache, _TL_PLAIN_DICT) and type(cache).__name__ != "TLSnapshotCache",
+                "type={}".format(type(cache).__name__))
+        if not isinstance(cache, _TL_PLAIN_DICT):
+            return
+        saved_menu = cache.get("menu") or {}
+        saved_chapter = cache.get("chapter") or {}
         r.check(s, "menu count matches live cache",
-                len(cache.menu) == len(live_cache.menu),
-                "got {} expected {}".format(len(cache.menu), len(live_cache.menu)))
+                len(saved_menu) == len(live_cache.menu),
+                "got {} expected {}".format(len(saved_menu), len(live_cache.menu)))
         r.check(s, "chapter count matches live cache",
-                len(cache.chapter) == len(live_cache.chapter),
-                "got {} expected {}".format(len(cache.chapter), len(live_cache.chapter)))
+                len(saved_chapter) == len(live_cache.chapter),
+                "got {} expected {}".format(len(saved_chapter), len(live_cache.chapter)))
 
-        all_snaps = list(cache.menu.values()) + list(cache.chapter.values())
+        all_snaps = list(saved_menu.values()) + list(saved_chapter.values())
         malformed = [
             snap for snap in all_snaps
             if not isinstance(snap, _TL_PLAIN_DICT) or "roots" not in snap
@@ -1425,6 +1435,198 @@ def _tl_test_jump_uses_pre_save(r: _TLTestResults) -> None:
 ## ─────────────────────────────────────────────────────────────────────────
 ## Synthetic jump tests
 ## ─────────────────────────────────────────────────────────────────────────
+
+def tl_find_mod_refs(data, mod_names):
+    # type: (bytes, set) -> list
+    """
+    Unpickle save bytes as if the mod were removed. Every store.<name> in
+    mod_names is recorded and replaced by an inert stand-in, so loading goes
+    on and all such references are collected. Returns them, sorted.
+    """
+    import io, sys
+    import pickle as _pickle
+    found = set()
+
+    class Missing(object):
+        def __new__(cls, *args, **kwargs):
+            return object.__new__(cls)
+        def __init__(self, *args, **kwargs):
+            pass
+        def __setstate__(self, state):
+            pass
+
+    ## Ren'Py 8 adds datetime/_ast fixups in its own Unpickler. Ren'Py 7
+    ## (Python 2) uses cPickle, which can't be subclassed.
+    if sys.version_info[0] >= 3:
+        base = renpy.compat.pickle.Unpickler
+    else:
+        base = _pickle.Unpickler
+
+    class ModFreeUnpickler(base):
+        def find_class(self, module, name):
+            if module == "store" and name in mod_names:
+                found.add("store." + name)
+                return Missing
+            return base.find_class(self, module, name)
+
+    f = io.BytesIO(data)
+    if sys.version_info[0] >= 3:
+        ModFreeUnpickler(f, fix_imports=True, encoding="utf-8",
+                         errors="surrogateescape").load()
+    else:
+        ModFreeUnpickler(f).load()
+    return sorted(found)
+
+
+def tl_test_save_loads_without_mod(r):
+    # type: (_TLTestResults) -> None
+    """
+    Issue #1a guard: pickle the live game state the way renpy.save does,
+    then unpickle it as if the mod were removed. Any mod class or function
+    reachable from the save fails the check by name. Also checks that a
+    normal load gives back a working TLSnapshotCache with its entries.
+    """
+    s = "save_loads_without_mod"
+    seed_key = -987654
+    cache = _tl_get_snapshot_cache()
+    seed = {"roots": {}, "ctx": b"", "rollback_limit": 0}
+    cache.menu[seed_key] = seed
+    try:
+        mod_names = tl_mod_global_names()
+        r.check(s, "mod names found", "TLSnapshotCache" in mod_names,
+                "found {} names".format(len(mod_names)))
+
+        renpy.game.log.complete(False)
+        roots = renpy.game.log.get_roots()
+        ## Same bytes renpy.save writes: 7.4-7.5 pickle via loadsave.dumps,
+        ## later versions via renpy.compat.pickle.
+        dumps = getattr(renpy.loadsave, "dumps", None) or renpy.compat.pickle.dumps
+        data = dumps((roots, renpy.game.log))
+
+        refs = tl_find_mod_refs(data, mod_names)
+        r.check(s, "save holds no mod class or function", not refs,
+                "referenced: {}".format(", ".join(refs)))
+
+        _, loaded_log = renpy.loadsave.loads(data)
+        loaded = tl_cache_from_state(getattr(loaded_log, "_tl_snapshot_cache", None))
+        r.check(s, "normal load restores TLSnapshotCache",
+                isinstance(loaded, TLSnapshotCache),
+                "got {}".format(type(loaded).__name__))
+        r.check(s, "restored cache keeps seeded menu entry", seed_key in loaded.menu)
+    except Exception as e:
+        r.check(s, "no exception", False, repr(e))
+    finally:
+        cache.menu.pop(seed_key, None)
+
+
+def tl_pickle_global_refs(data):
+    # type: (bytes) -> set
+    """
+    Every "module.name" global a pickle references, found by walking its
+    opcodes. Nothing is unpickled, so no object is built and game state is
+    untouched. Protocol 4+ STACK_GLOBAL takes the two strings pushed just
+    before it, either fresh or fetched from the memo.
+    Ren'Py 7 ships no pickletools; its saves are protocol 2, where every
+    global is a text GLOBAL opcode: c<module>\\n<name>\\n.
+    """
+    try:
+        import pickletools
+    except ImportError:
+        import re
+        pattern = re.compile(b"c([A-Za-z_][\\w.]*)\n([A-Za-z_][\\w.]*)\n")
+        return set(m.decode("utf-8") + "." + n.decode("utf-8")
+                   for m, n in pattern.findall(data))
+    refs = set()
+    memo = {}
+    pushed = []
+    last = None
+    for op, arg, _pos in pickletools.genops(data):
+        name = op.name
+        if name in ("GLOBAL", "INST"):
+            refs.add(str(arg).replace(" ", ".", 1))
+            pushed.append(None)
+        elif name == "STACK_GLOBAL":
+            if len(pushed) >= 2 and pushed[-2] and pushed[-1]:
+                refs.add(pushed[-2] + "." + pushed[-1])
+            pushed.append(None)
+        elif name == "MEMOIZE":
+            memo[len(memo)] = last
+        elif name in ("PUT", "BINPUT", "LONG_BINPUT"):
+            memo[arg] = last
+        elif name in ("GET", "BINGET", "LONG_BINGET"):
+            last = memo.get(arg)
+            pushed.append(last)
+        elif op.stack_after:
+            last = arg if "UNICODE" in name or "STRING" in name else None
+            pushed.append(last)
+        del pushed[:-2]
+    return refs
+
+
+def tl_test_saves_on_disk_mod_free(r):
+    # type: (_TLTestResults) -> None
+    """
+    Issue #1a guard, read-only: scan every save file in every active save
+    folder and fail on any whose log references a mod class or function (it
+    would fail to load without the mod). Also check that the debug.txt report
+    lists exactly those files. Files are only opened for
+    reading; nothing is written, renamed, re-signed or unpickled.
+    """
+    import os, sys, zipfile
+    s = "saves_on_disk_mod_free"
+    try:
+        mod_names = tl_mod_global_names()
+        suffix = getattr(sys.modules["renpy"], "savegame_suffix", "-LT1.save")
+        multi = renpy.loadsave.location
+        locations = getattr(multi, "locations", None) or [multi]
+        dirs = []
+        for loc in locations:
+            d = getattr(loc, "directory", None)
+            if getattr(loc, "active", True) and d and os.path.isdir(d) and d not in dirs:
+                dirs.append(d)
+        r.check(s, "save folders found", bool(dirs))
+
+        bad = []
+        bad_files = set()
+        unreadable = []
+        scanned = 0
+        with renpy.savelocation.disk_lock:
+            for d in dirs:
+                for fn in sorted(os.listdir(d)):
+                    if not fn.endswith(suffix):
+                        continue
+                    path = os.path.join(d, fn)
+                    try:
+                        with zipfile.ZipFile(path, "r") as zf:
+                            log = zf.read("log")
+                    except Exception as e:
+                        unreadable.append("{}: {!r}".format(fn, e))
+                        continue
+                    scanned += 1
+                    ## Cheap byte filter first; walk opcodes only on a hit.
+                    hits = [n for n in mod_names if n.encode("utf-8") in log]
+                    if not hits:
+                        continue
+                    refs = sorted(ref for ref in tl_pickle_global_refs(log)
+                                  if ref.startswith("store.") and ref[6:] in mod_names)
+                    if refs:
+                        bad.append("{} [{}]: {}".format(fn, os.path.basename(d), ", ".join(refs)))
+                        bad_files.add((fn, os.path.basename(d)))
+
+        r.check(s, "save files scanned", scanned > 0,
+                "{} files in {} folder(s)".format(scanned, len(dirs)))
+        r.check(s, "all save files readable", not unreadable, "; ".join(unreadable))
+        r.check(s, "no save file references a mod class or function", not bad,
+                "{} of {} affected: {}".format(len(bad), scanned, " | ".join(bad)))
+        ## The debug.txt report's fast name scan must find exactly the files
+        ## this opcode walk finds.
+        reported = set(tl_find_unportable_saves(mod_names))
+        r.check(s, "debug report lists the same files", reported == bad_files,
+                "only in report: {}; only in scan: {}".format(
+                    sorted(reported - bad_files), sorted(bad_files - reported)))
+    except Exception as e:
+        r.check(s, "no exception", False, repr(e))
+
 
 def _tl_test_cache_not_in_get_roots(r: _TLTestResults) -> None:
     """
@@ -2657,6 +2859,8 @@ def _tl_run_tests():
     _tl_test_pre_save_slot_format(r)
     _tl_test_jump_uses_pre_save(r)
     _tl_test_cache_not_in_get_roots(r)
+    tl_test_save_loads_without_mod(r)
+    tl_test_saves_on_disk_mod_free(r)
     _tl_test_snapshot_no_live_aliasing(r)
     _tl_test_cache_transfer(r)
     _tl_test_unfreeze_builds_rollback_log(r)

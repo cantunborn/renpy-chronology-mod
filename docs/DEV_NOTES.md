@@ -43,8 +43,9 @@ The cache is a **reference-sharing / persistent-data-structure** design: it owns
 | `cache_menu` / `cache_chapter` | `(self, key, snap) → None` | Writes snap to `self.menu[key]` / `self.chapter[key]`. |
 | `get_menu` / `get_chapter` | `(self, key) → dict or None` | `self.menu.get(key)` / `self.chapter.get(key)`. |
 | `transfer_to` | `(self, new_log) → None` | Sets `new_log._tl_snapshot_cache = self`; called before `unfreeze()` so the cache survives the log replacement. |
+| `__reduce__` | `(self) → tuple` | Pickles as `TL_CORE_DICT(vars(self))` (the interpreter's own dict; `__builtin__.dict` on Py2). Saves never reference the class, so they load without the mod (#1a). |
 
-**Free-function wrappers** (`_tl_make_cache`, `_tl_get_snapshot_cache`, `_tl_init_snapshot_cache`, `_tl_capture_snapshot`, `_tl_cache_menu_snapshot`, `_tl_cache_chapter_snapshot`, `_tl_get_menu_snapshot`, `_tl_get_chapter_snapshot`, `_tl_transfer_snapshot_cache`) all delegate to the singleton instance at `renpy.game.log._tl_snapshot_cache` — no external caller's call signature changed when the cache moved from a dict to a class. Both `_tl_get_snapshot_cache` and `_tl_init_snapshot_cache` guard with `isinstance(cache, TLSnapshotCache)` rather than `hasattr` — a stale `dict` (e.g. from rpyc-replacement deserialization where the class was unavailable at pickle time) is discarded and a fresh cache created in its place.
+**Free-function wrappers** (`_tl_make_cache`, `_tl_get_snapshot_cache`, `_tl_init_snapshot_cache`, `_tl_capture_snapshot`, `_tl_cache_menu_snapshot`, `_tl_cache_chapter_snapshot`, `_tl_get_menu_snapshot`, `_tl_get_chapter_snapshot`, `_tl_transfer_snapshot_cache`) all delegate to the singleton instance at `renpy.game.log._tl_snapshot_cache` — no external caller's call signature changed when the cache moved from a dict to a class. `_tl_get_snapshot_cache` (and `_tl_init_snapshot_cache`, which calls it) goes through `tl_live_cache_or_none(log)`. A loaded save holds the cache as a plain dict (see `__reduce__`); it is converted in place by `tl_cache_from_state(state)`, keeping `menu`, `chapter` and `_last_roots`. Any other value gives a fresh cache.
 
 **Restore-path functions:**
 
@@ -430,6 +431,11 @@ Post-load validation and save compatibility. Runs at `init -1`.
 |----------|-----------|-------------|
 | `_tl_validate_on_load` | `() → None` | Registered `after_load_callback`; resets `_tl_history` if wrong type; drops malformed nodes; re-indexes; migrates pre-v1.1 `chapter_start` tags to `_tl_chapter_markers`; validates `_tl_shadow_path`; clears transient UI state (`_tl_modal_node`, `_tl_chap_end_slot`, `_tl_ghost_nodes`). |
 | `_tl_heal_restarting_screens` | `() → None` | Also registered `after_load_callback`; loops `renpy.config.layers` and `renpy.get_showing_tags(layer)`, resets any stuck `restarting` flag on a shown screen, and calls `renpy.restart_interaction()`. |
+| `tl_mod_global_names` | `() → set` | Store keys and `__name__`s of store values that are mod functions or classes (`tl_is_mod_callable`: code file under the mod folder). |
+| `tl_pickle_names` | `(data) → set` | Global names in a pickle by regex, no unpickling: protocol 0-3 text `GLOBAL`, protocol 4+ `SHORT_BINUNICODE` before `STACK_GLOBAL`. May over-report. |
+| `tl_find_unportable_saves` | `(mod_names) → list` | `(file, folder)` of every save in every active folder (sync included) whose `log` references a mod name. Reads under `disk_lock`; never writes. |
+| `tl_report_unportable_saves` | `(mod_names) → None` | Logs the affected saves to `debug.txt` with a "load and save again" hint. |
+| `tl_start_save_report` | `() → None` | Registered `periodic_callback`; once per session (function-attribute flag) starts a daemon thread running the report (#1a). |
 
 **Compatibility cases handled:**
 - Mod installed on existing save → graceful empty state, recording starts from installation point
@@ -893,10 +899,12 @@ Tests RenPy-dependent behavior that cannot be run outside the engine.
 | `on_load` | 6 | `on_load` hook: stale replay state cleared, menu-branch and chapter-branch shadow path staging |
 | `interact_callback_var_flush` | 4 | Interact callback flushes pending variable-change notifications when enabled, discards silently when disabled |
 | `log_truncation` | 8 | Rollback log truncation for save: full save preserved before truncation, log correctly restored after, truncated save smaller than full |
-| `snapshot_cache_save_round_trip` | 10 | Writes a real save via `renpy.save()` to a private slot, reads the file back with raw `zipfile`/`pickle` (never `renpy.load()`), and asserts: exactly one `TLSnapshotCache` survives, menu/chapter counts match the live cache, every snapshot has the roots/ctx/rollback_limit shape, and no object shared by reference across cached snapshots carries divergent content at different appearances |
+| `snapshot_cache_save_round_trip` | 10 | Writes a real save via `renpy.save()` to a private slot, reads the file back with raw `zipfile`/`pickle` (never `renpy.load()`), and asserts: the cache comes back as a plain dict (no mod class, issue #1a), menu/chapter counts match the live cache, every snapshot has the roots/ctx/rollback_limit shape, and no object shared by reference across cached snapshots carries divergent content at different appearances |
 | `pre_save_slot` | 9 | Pre-save slot naming: hashed format, deterministic, distinct from post-choice slot, index/context sensitive |
 | `jump_uses_pre_save` | 5 | Jump-to-node uses the pre-save slot when available: `load_slot` set to the matching pre-save slot for the target index |
 | `cache_not_in_get_roots` | 9 | Snapshot cache lives on the log object, not inside roots; menu/chapter entries have valid roots, context, and resolvable labels |
+| `save_loads_without_mod` | 4 | Live state pickled as `renpy.save` does holds no `store.<name>` bound to mod code (unpickled with mod names stubbed); normal load still restores a `TLSnapshotCache` with its entries |
+| `saves_on_disk_mod_free` | 5 | Read-only scan of every `.save` in every active save folder: walks each `log` pickle's global opcodes (no unpickling) and fails on any file referencing mod classes/functions, until each is re-saved. The `debug.txt` report (`tl_find_unportable_saves`) must list exactly the same files. Nothing is written, renamed or re-signed |
 | `cache_transfer` | 4 | Snapshot cache transferred to a new `RollbackLog` on rollback: menu and chapter entries preserved |
 | `unfreeze_builds_rollback_log` | 10 | Unfreeze builds a valid `RollbackLog`/`Rollback` pair: field contract, `rollback_limit` legacy fallback, context copied not aliased |
 | `snapshot_ctx_isolation` | 6 | Repeated unfreeze calls on the same snapshot never share or mutate each other's decoded context |

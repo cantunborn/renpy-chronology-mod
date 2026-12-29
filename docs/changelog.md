@@ -7,6 +7,10 @@ that is present in the codebase but not yet committed.
 
 ## Unreleased
 
+### Fix: saves could not be loaded without the mod (#1a)
+
+Saves pickled the snapshot cache as a `TLSnapshotCache` instance. Without the mod, loading failed with `Can't get attribute`. `TLSnapshotCache` now pickles as a plain dict and is converted back on access. So loading an affected save and saving it again fixes it. Save files are never rewritten. Once per session, a read-only background scan lists affected saves in `debug.txt` (all active folders, sync included). `saves_on_disk_mod_free` fails on affected saves and checks that the report matches its own scan. `snapshot_cache_save_round_trip` now expects the saved cache to be a plain dict.
+
 ### Fix: `_tl_history`, `_tl_context` and `_tl_chapter_markers` copied the whole list on every append (#1c)
 
 Each menu rebound these lists to a copy (`x = x + [item]`). That is O(n) work per menu, and the rollback log kept every old full list. They now use in-place `.append`. Ren'Py still rolls these back, since they are `RevertableList`s, and stores only the changed part of lists of 25+ items (`config.list_compression_length`). Checked in the 7.4.8, 7.8.7, 8.0.3 and 8.5.0 SDKs. New in-game suite `lists_append_in_place`.

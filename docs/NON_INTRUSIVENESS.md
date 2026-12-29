@@ -96,8 +96,10 @@ The mod appends its own callbacks:
 - `config.start_callbacks.append(_tl_on_game_start)`
 - `config.after_load_callbacks.append(_tl_on_load)`
 - `config.after_load_callbacks.append(_tl_validate_on_load)`
+- `config.after_load_callbacks.append(_tl_heal_restarting_screens)`
 - `config.interact_callbacks.append(_tl_interact_callback)`
 - `config.label_callbacks.append(_tl_chapter_label_cb)`
+- `config.periodic_callbacks.append(tl_start_save_report)` (once per session, read-only save scan)
 
 These are append-only — existing callbacks are unaffected.
 
@@ -128,7 +130,7 @@ node.get("affecting_vars") or []
 
 **Mod added to existing save**: state starts empty, recording begins from the installation point forward. No crash, no corruption.
 
-**Mod removed from save with data**: Ren'Py ignores unknown `_tl_*` persistent/store keys. No crash.
+**Mod removed from save with data**: Ren'Py ignores unknown `_tl_*` persistent/store keys. The snapshot cache pickles as a plain dict, so saves hold no mod classes. Saves written by older mod versions do not load until loaded and saved again with the mod; `debug.txt` lists them (#1a).
 
 ## Known ecosystem risk
 
